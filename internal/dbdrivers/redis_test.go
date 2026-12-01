@@ -6,7 +6,7 @@ import (
 	"time"
 
 	"github.com/alicebob/miniredis/v2"
-	"github.com/go-redis/redis/v8"
+	"github.com/redis/go-redis/v9"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -68,7 +68,6 @@ func TestRedisDBConn_SetNX_afterExpiry(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, "v2", got)
 }
-
 
 func Test_connectRedisDB(t *testing.T) {
 	type args struct {
