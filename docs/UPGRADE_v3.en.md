@@ -25,7 +25,7 @@ With this major version, bean also unifies logging, reworks 404 / 405 handling, 
 
 | Category | Main changes | What downstream projects need to do | Details |
 | --- | --- | --- | --- |
-| Dependencies and module path | `bean/v3`, `echo/v5`, `echo-contrib/v5`, sentry-go/echo v0.50+; Go 1.25+ | Update `go.mod` and run the bulk replacement | [2](#2-requirements), [3](#3-upgrade-steps) |
+| Dependencies and module path | `bean/v3`, `echo/v5`, `echo-contrib/v5`, sentry-go/echo v0.50+; Go 1.27+ | Update `go.mod` and run the bulk replacement | [2](#2-requirements), [3](#3-upgrade-steps) |
 | Compile-time incompatibilities | `*echo.Context`, `HTTPError`, `bean.New()` returns an error, logging API, Binder / Renderer signatures, routing API, etc. | **Code changes required** | [4](#4-required-code-changes) |
 | Configuration | `accessLog.bodyDumpMaskParam` renamed; `http` settings can be omitted but the `keepAlive` default changed; new `debugLogLevel` | **`env.json` changes required** (rename); check the defaults | [5](#5-configuration-changes-envjson) |
 | Log format | The application log, Echo log and access log are unified into a single JSON format, and field names changed | Adjust parsing rules and alerts on your log platform | [6.2](#62-logging) |
@@ -40,7 +40,7 @@ With this major version, bean also unifies logging, reworks 404 / 405 handling, 
 
 | Item | v2 | v3 |
 | --- | --- | --- |
-| Go | 1.24+ | **1.25+** (required by Echo v5); bean's own `go.mod` uses 1.26 |
+| Go | 1.24+ | **1.27+** (required by bean; Echo v5 itself requires 1.25+) |
 | bean | `github.com/retail-ai-inc/bean/v2` | `github.com/retail-ai-inc/bean/v3` |
 | Echo | `github.com/labstack/echo/v4` | `github.com/labstack/echo/v5` |
 | echo-contrib | `github.com/labstack/echo-contrib` | `github.com/labstack/echo-contrib/v5` |
@@ -672,7 +672,7 @@ When `ssl.hotReload` is enabled, all connections using the same certificate file
 
 **Compilation**
 
-- [ ] Go version ≥ 1.25
+- [ ] Go version ≥ 1.27
 - [ ] Run the bulk replacement from section 3
 - [ ] Keep only `bean/v3`, `echo/v5`, `echo-contrib/v5` in `go.mod`, and run `go mod tidy`
 - [ ] Switch logging to the slog style (`Debugf` etc. can stay for now, but are deprecated); calls with a non-string message such as `Error(err)` must be changed

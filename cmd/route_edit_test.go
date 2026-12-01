@@ -159,9 +159,20 @@ func TestDockerName(t *testing.T) {
 }
 
 func TestProjectGoVersion(t *testing.T) {
-	dir := t.TempDir()
-	require.NoError(t, os.WriteFile(filepath.Join(dir, "go.mod"), []byte("module demo\n\ngo 1.26.10\n"), 0o644))
-	assert.Equal(t, "1.26", projectGoVersion(dir))
+	for _, tt := range []struct {
+		name    string
+		content string
+	}{
+		{"patch version", "module demo\n\ngo 1.27.0\n"},
+		{"minor version", "module demo\n\ngo 1.27\n"},
+		{"toolchain directive", "module demo\n\ngo 1.27.0\n\ntoolchain go1.27.1\n"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			dir := t.TempDir()
+			require.NoError(t, os.WriteFile(filepath.Join(dir, "go.mod"), []byte(tt.content), 0o644))
+			assert.Equal(t, "1.27", projectGoVersion(dir))
+		})
+	}
 }
 
 func TestParseRouteList(t *testing.T) {

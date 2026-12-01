@@ -22,7 +22,7 @@ func init() {
 			err := helloWorld("hello")
 			if err != nil {
 				// If you turn on `sentry` via env.json then the error will be captured by sentry otherwise ignore.
-				trace.SentryCaptureException(nil, err)
+				trace.SentryCaptureException(cmd.Context(), err)
 			}
 
 			return err

@@ -95,10 +95,14 @@ func start(cmd *cobra.Command, args []string) {
 
 	b.BeforeServe = func() {
 		// Init DB dependency.
-		b.InitDB()
+		if err := b.InitDB(); err != nil {
+			log.Fatalf("Failed to initialize databases: %v", err)
+		}
 
 		// Init different routes.
-		routers.Init(b)
+		if err := routers.Init(b); err != nil {
+			log.Fatalf("Failed to initialize routes: %v", err)
+		}
 
 		// You can also replace the default error handler:
 		// b.Echo.HTTPErrorHandler = YourErrorHandler()

@@ -25,7 +25,7 @@ Bean v3 的核心变化是把底层 Web 框架从 **Echo v4** 升级到 **Echo v
 
 | 类别 | 主要内容 | 下游项目需要做什么 | 详见 |
 | --- | --- | --- | --- |
-| 依赖与模块路径 | `bean/v3`、`echo/v5`、`echo-contrib/v5`、sentry-go/echo v0.50+；Go 1.25+ | 更新 `go.mod`，执行批量替换 | [2](#2-环境要求)、[3](#3-升级步骤) |
+| 依赖与模块路径 | `bean/v3`、`echo/v5`、`echo-contrib/v5`、sentry-go/echo v0.50+；Go 1.27+ | 更新 `go.mod`，执行批量替换 | [2](#2-环境要求)、[3](#3-升级步骤) |
 | 编译不兼容 | `*echo.Context`、`HTTPError`、`bean.New()` 返回 error、日志 API、Binder / Renderer 签名、路由 API 等 | **必须修改代码** | [4](#4-必须修改的代码) |
 | 配置 | `accessLog.bodyDumpMaskParam` 改名；`http` 配置可省略但 `keepAlive` 默认值改变；新增 `debugLogLevel` | **必须修改 `env.json`**（改名），核对默认值 | [5](#5-配置变更envjson) |
 | 日志格式 | 应用日志、Echo 日志与访问日志统一为同一种 JSON 格式，字段名改变 | 调整日志平台的解析规则和告警 | [6.2](#62-日志) |
@@ -40,7 +40,7 @@ Bean v3 的核心变化是把底层 Web 框架从 **Echo v4** 升级到 **Echo v
 
 | 项目 | v2 | v3 |
 | --- | --- | --- |
-| Go | 1.24+ | **1.25+**（Echo v5 要求），bean 自身 `go.mod` 为 1.26 |
+| Go | 1.24+ | **1.27+**（bean 要求；Echo v5 最低要求为 1.25） |
 | bean | `github.com/retail-ai-inc/bean/v2` | `github.com/retail-ai-inc/bean/v3` |
 | Echo | `github.com/labstack/echo/v4` | `github.com/labstack/echo/v5` |
 | echo-contrib | `github.com/labstack/echo-contrib` | `github.com/labstack/echo-contrib/v5` |
@@ -672,7 +672,7 @@ v2 用一个全局中间件在每个请求上遍历全部路由、自行匹配�
 
 **编译**
 
-- [ ] Go 版本 ≥ 1.25
+- [ ] Go 版本 ≥ 1.27
 - [ ] 执行第 3 节的批量替换
 - [ ] `go.mod` 中只保留 `bean/v3`、`echo/v5`、`echo-contrib/v5`，并执行 `go mod tidy`
 - [ ] 日志改为 slog 写法（`Debugf` 等可暂时保留，已废弃）；`Error(err)` 这类非 string 消息的调用需要修改

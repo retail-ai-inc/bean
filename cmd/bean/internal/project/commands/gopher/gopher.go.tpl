@@ -16,20 +16,6 @@ import (
 	"github.com/spf13/cobra"
 )
 
-type gopherRepositories struct {
-	// TODO: You can add your repositories here
-
-	// helloRepo        repositories.HelloRepository
-	// worldRepo        repositories.WorldRepository
-}
-
-type gopherServices struct {
-	// TODO: You can add your services here
-
-	// helloSvc         services.HelloService
-	// worldSvc         services.WorldService
-}
-
 var GopherCmd = &cobra.Command{
 	Use:   "gopher [command]",
 	Short: "This command requires a sub command parameter of your own.",
@@ -69,7 +55,9 @@ func initBean(isInitDB ...bool) *bean.Bean {
 
 		// Init DB dependency.
 		if len(isInitDB) == 0 || isInitDB[0] {
-			b.InitDB()
+			if err := b.InitDB(); err != nil {
+				log.Fatalf("Failed to initialize databases: %v", err)
+			}
 		}
 	})
 
