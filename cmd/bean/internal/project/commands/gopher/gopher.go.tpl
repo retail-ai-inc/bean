@@ -2,7 +2,7 @@
 package gopher
 
 import (
-	"log"
+	"fmt"
 	"sync"
 
 	// msentry "{{ .PkgPath }}/packages/sentry"
@@ -24,9 +24,14 @@ var GopherCmd = &cobra.Command{
 
 var b *bean.Bean
 var once sync.Once
+var initErr error
 
-func initBean(isInitDB ...bool) *bean.Bean {
+func initBean(isInitDB ...bool) (*bean.Bean, error) {
 	once.Do(func() {
+		if config.Bean == nil {
+			initErr = bean.ErrConfigNotLoaded
+			return
+		}
 		// Prepare sentry options before initialize bean.
 		if config.Bean.Sentry.On {
 			config.Bean.Sentry.ClientOptions = &sentry.ClientOptions{
@@ -43,7 +48,8 @@ func initBean(isInitDB ...bool) *bean.Bean {
 		var err error
 		b, err = bean.New()
 		if err != nil {
-			log.Fatalf("Failed to initialize bean: %v", err)
+			initErr = fmt.Errorf("initialize bean: %w", err)
+			return
 		}
 		b.Echo.AcquireContext().Reset(nil, nil)
 
@@ -56,10 +62,17 @@ func initBean(isInitDB ...bool) *bean.Bean {
 		// Init DB dependency.
 		if len(isInitDB) == 0 || isInitDB[0] {
 			if err := b.InitDB(); err != nil {
-				log.Fatalf("Failed to initialize databases: %v", err)
+				initErr = fmt.Errorf("initialize databases: %w", err)
 			}
 		}
 	})
 
-	return b
+	return b, initErr
+}
+
+func Shutdown() error {
+	if b == nil {
+		return nil
+	}
+	return b.ShutdownAll()
 }

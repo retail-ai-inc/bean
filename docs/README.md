@@ -304,7 +304,6 @@ import (
  "errors"
  "fmt"
 
- "github.com/retail-ai-inc/bean/v3"
  "github.com/retail-ai-inc/bean/v3/trace"
  "github.com/spf13/cobra"
 )
@@ -315,7 +314,9 @@ func init() {
   Short: "Hello world!",
   Long:  `This command will just print hello world otherwise hello mars`,
   RunE: func(cmd *cobra.Command, args []string) error {
-   NewHellowWorld()
+   if err := NewHellowWorld(); err != nil {
+    return err
+   }
    err := helloWorld("hello")
    if err != nil {
     // If you turn on `sentry` via env.json then the error will be captured by sentry otherwise ignore.
@@ -329,9 +330,10 @@ func init() {
  GopherCmd.AddCommand(cmd)
 }
 
-func NewHellowWorld() {
+func NewHellowWorld() error {
  // IMPORTANT: If you pass `false` then database connection will not be initialized.
- _ = initBean(false)
+ _, err := initBean(false)
+ return err
 }
 
 func helloWorld(h string) error {
