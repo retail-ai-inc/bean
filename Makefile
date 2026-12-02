@@ -1,7 +1,6 @@
 GOPATH=$(shell go env GOPATH)
-# GOLANGCI_LINT_VERSION is the latest version of golangci-lint
-# adjusted to match the Go version used in this project
-GOLANGCI_LINT_VERSION=v2.2.1
+GOLANGCI_LINT_VERSION=v2.15.0
+GOLANGCI_LINT=$(GOPATH)/bin/golangci-lint
 
 all: lint test build
 
@@ -17,13 +16,12 @@ build-slim: ## build without symbol and DWARF table, smaller binary but no debug
 install: ## install the binary to $GOPATH/bin
 	go install ./cmd/bean
 
-lint: ## run all the lint tools, install golangci-lint if not exist
-ifeq (,$(wildcard $(GOPATH)/bin/golangci-lint))
-	 go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@$(GOLANGCI_LINT_VERSION) > /dev/null
-	$(GOPATH)/bin/golangci-lint run
-else
-	$(GOPATH)/bin/golangci-lint run
-endif
+lint: ## install the pinned linter with the current Go toolchain and run it
+	@case "$$($(GOLANGCI_LINT) version 2>/dev/null)" in \
+		*"version $(patsubst v%,%,$(GOLANGCI_LINT_VERSION)) built with $(shell go env GOVERSION) "*) ;; \
+		*) GOTOOLCHAIN=$(shell go env GOVERSION) go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@$(GOLANGCI_LINT_VERSION) ;; \
+	esac
+	$(GOLANGCI_LINT) run --timeout=180s
 
 vet-field: ## Field Alignment
 ifeq (,$(wildcard $(GOPATH)/bin/fieldalignment))
