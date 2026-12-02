@@ -45,6 +45,7 @@ With this major version, bean also unifies logging, reworks 404 / 405 handling, 
 | Echo | `github.com/labstack/echo/v4` | `github.com/labstack/echo/v5` |
 | echo-contrib | `github.com/labstack/echo-contrib` | `github.com/labstack/echo-contrib/v5` |
 | sentry-go/echo | ≤ v0.44.x | **v0.50.0+** (based on Echo v5) |
+| go-redis | `github.com/go-redis/redis/v8` | `github.com/redis/go-redis/v9` **v9.24.0** (requires Go 1.26; bean still requires 1.27) |
 | gommon | `github.com/labstack/gommon` (logging) | No longer a dependency |
 
 ## 3. Upgrade steps
@@ -57,9 +58,10 @@ go get github.com/retail-ai-inc/bean/v3@v3.0.0
 
 ```bash
 go get github.com/labstack/echo/v5@latest
+go get github.com/redis/go-redis/v9@v9.24.0
 ```
 
-Then remove `github.com/retail-ai-inc/bean/v2` and `github.com/labstack/echo/v4` from `go.mod` and run:
+After replacing imports in step 2, remove the old direct dependencies `github.com/retail-ai-inc/bean/v2`, `github.com/labstack/echo/v4` and `github.com/go-redis/redis/v8` from `go.mod` and run:
 
 ```bash
 go mod tidy
@@ -76,7 +78,7 @@ go install github.com/retail-ai-inc/bean/v3/cmd/bean@latest
 Run the following replacement in the project root (`perl` works on both macOS and Linux):
 
 ```bash
-find . -type f -name '*.go' -not -path './vendor/*' -print0 | xargs -0 perl -pi -e 's#retail-ai-inc/bean/v2\b#retail-ai-inc/bean/v3#g; s#labstack/echo/v4#labstack/echo/v5#g; s#labstack/echo-contrib/#labstack/echo-contrib/v5/#g; s/(?<![\*\w.])echo\.Context\b/*echo.Context/g; s#\becho\.Map\b#map[string]any#g'
+find . -type f -name '*.go' -not -path './vendor/*' -print0 | xargs -0 perl -pi -e 's#retail-ai-inc/bean/v2\b#retail-ai-inc/bean/v3#g; s#labstack/echo/v4#labstack/echo/v5#g; s#github\.com/go-redis/redis/v8\b#github.com/redis/go-redis/v9#g; s#labstack/echo-contrib/#labstack/echo-contrib/v5/#g; s/(?<![\*\w.])echo\.Context\b/*echo.Context/g; s#\becho\.Map\b#map[string]any#g'
 ```
 
 It performs the following:
@@ -86,6 +88,7 @@ It performs the following:
 | `github.com/retail-ai-inc/bean/v2/...` | `github.com/retail-ai-inc/bean/v3/...` |
 | `github.com/labstack/echo/v4` | `github.com/labstack/echo/v5` |
 | `github.com/labstack/echo-contrib/xxx` | `github.com/labstack/echo-contrib/v5/xxx` |
+| `github.com/go-redis/redis/v8` | `github.com/redis/go-redis/v9` |
 | `func(c echo.Context) error` | `func(c *echo.Context) error` |
 | `echo.Map{...}` | `map[string]any{...}` |
 
@@ -529,7 +532,12 @@ The following problems already existed in v2 and are fixed in v3.
 
 ### 6.5 Databases and caches
 
-#### 6.5.1 Redis method fixes
+#### 6.5.1 Redis client upgrade and method fixes
+
+- **Change**: the client moves from go-redis v8 to `github.com/redis/go-redis/v9` v9.24.0; this is a client upgrade, not a requirement to upgrade the Redis server.
+- **Code compatibility**: `Pipeliner`, `Cmder`, `Script` and `UniversalClient` in bean's public APIs all come from v9; downstream imports, callbacks, interfaces and test doubles must not mix in v8 types. `ZAdd(ctx, key, ...*redis.Z)` becomes `ZAdd(ctx, key, ...redis.Z)`; change corresponding slices to `[]redis.Z`. `GeoAdd` still takes `...*redis.GeoLocation`; do not convert it to values. Custom hooks using `BeforeProcess` / `AfterProcess` and `BeforeProcessPipeline` / `AfterProcessPipeline` must implement `DialHook`, `ProcessHook` and `ProcessPipelineHook` instead, wrapping and calling `next` to retain before/after processing.
+- **Connection behavior**: v9 negotiates RESP3 by default and falls back to RESP2 when the server rejects `HELLO` with a Redis error. Initialization also sends `CLIENT SETINFO`; Redis errors indicating lack of support are ignored. Maintenance notifications default to `auto` and are disabled automatically when unsupported. These normal fallbacks do not guarantee compatibility with every old server or proxy: network timeouts, disconnects or malformed protocol responses may still fail the connection.
+- **What to do**: verify connections, pipelines and Lua against your actual Redis / proxy environment. In particular, check raw `Do` / Lua result shapes and type assertions (RESP2 / RESP3 can differ), and review v9 fields, defaults and semantics for custom timeout and pool settings. Adjust `Protocol`, `DisableIdentity` or `MaintNotificationsConfig` only for affected clients after confirming a specific compatibility problem; do not disable these features globally.
 
 | Method | Problem in v2 | v3 |
 | --- | --- | --- |
@@ -674,7 +682,8 @@ When `ssl.hotReload` is enabled, all connections using the same certificate file
 
 - [ ] Go version ≥ 1.27
 - [ ] Run the bulk replacement from section 3
-- [ ] Keep only `bean/v3`, `echo/v5`, `echo-contrib/v5` in `go.mod`, and run `go mod tidy`
+- [ ] Switch direct dependencies in `go.mod` to `bean/v3`, `echo/v5`, `echo-contrib/v5` and `github.com/redis/go-redis/v9` v9.24.0, remove their old direct dependencies, and run `go mod tidy`
+- [ ] Use v9 types for Redis public APIs, adjust `ZAdd` arguments and custom hooks; keep pointer arguments for `GeoAdd` (see 6.5.1)
 - [ ] Switch logging to the slog style (`Debugf` etc. can stay for now, but are deprecated); calls with a non-string message such as `Error(err)` must be changed
 - [ ] Check all `*echo.HTTPError` type assertions and use `echo.StatusCode(err)` / `echo.HTTPStatusCoder` instead
 - [ ] Swap the parameter order of a custom `b.Echo.HTTPErrorHandler`
@@ -702,6 +711,7 @@ When `ssl.hotReload` is enabled, all connections using the same certificate file
 
 **Runtime verification**
 
+- [ ] Verify connections, pipelines and raw `Do` / Lua results against the actual Redis / proxy environment, review custom timeout and pool settings, and distinguish normal negotiation fallback from connection failures (see 6.5.1)
 - [ ] Check the startup log for the warning `route is not registered because its method is not listed in http.allowedMethod`
 - [ ] Start the service and verify the responses and access logs for 404 / 405 / 500 / timeouts
 - [ ] Services with long-running async tasks: make sure the graceful shutdown time is long enough (see 6.6)

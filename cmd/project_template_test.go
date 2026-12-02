@@ -7,6 +7,7 @@ import (
 	"go/parser"
 	"go/token"
 	"os"
+	"strings"
 	"testing"
 	"text/template"
 
@@ -74,6 +75,20 @@ func assertTemplateErrorGuard(t *testing.T, node ast.Node, callName, message str
 		return true
 	})
 	assert.True(t, found, "missing error guard for %s", callName)
+}
+
+func TestProjectRedisModuleTemplate(t *testing.T) {
+	data, err := os.ReadFile("bean/internal/project/go.mod.tpl")
+	require.NoError(t, err)
+	tmpl, err := template.New("go.mod").Option("missingkey=error").Parse(string(data))
+	require.NoError(t, err)
+	var buf bytes.Buffer
+	require.NoError(t, tmpl.Execute(&buf, Project{PkgPath: "example.com/app"}))
+	assert.Contains(t, buf.String(), "github.com/redis/go-redis/v9 v9.24.0")
+	assert.NotContains(t, buf.String(), "github.com/go-redis/redis/v8")
+	for line := range strings.SplitSeq(buf.String(), "\n") {
+		assert.False(t, strings.HasPrefix(strings.TrimSpace(line), "replace "), "template must not retain local verification replacements")
+	}
 }
 
 func TestProjectCommandTemplateSyntax(t *testing.T) {

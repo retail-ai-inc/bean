@@ -45,6 +45,7 @@ Bean v3 的核心变化是把底层 Web 框架从 **Echo v4** 升级到 **Echo v
 | Echo | `github.com/labstack/echo/v4` | `github.com/labstack/echo/v5` |
 | echo-contrib | `github.com/labstack/echo-contrib` | `github.com/labstack/echo-contrib/v5` |
 | sentry-go/echo | ≤ v0.44.x | **v0.50.0+**（基于 Echo v5） |
+| go-redis | `github.com/go-redis/redis/v8` | `github.com/redis/go-redis/v9` **v9.24.0**（最低 Go 1.26；bean 仍要求 1.27） |
 | gommon | `github.com/labstack/gommon`（日志） | 不再依赖 |
 
 ## 3. 升级步骤
@@ -57,9 +58,10 @@ go get github.com/retail-ai-inc/bean/v3@v3.0.0
 
 ```bash
 go get github.com/labstack/echo/v5@latest
+go get github.com/redis/go-redis/v9@v9.24.0
 ```
 
-然后把 `go.mod` 中的 `github.com/retail-ai-inc/bean/v2`、`github.com/labstack/echo/v4` 删除，执行：
+完成第 2 步的导入替换后，把 `go.mod` 中旧的 `github.com/retail-ai-inc/bean/v2`、`github.com/labstack/echo/v4`、`github.com/go-redis/redis/v8` 直接依赖删除，执行：
 
 ```bash
 go mod tidy
@@ -76,7 +78,7 @@ go install github.com/retail-ai-inc/bean/v3/cmd/bean@latest
 在项目根目录执行以下替换（macOS / Linux 均可用 `perl`）：
 
 ```bash
-find . -type f -name '*.go' -not -path './vendor/*' -print0 | xargs -0 perl -pi -e 's#retail-ai-inc/bean/v2\b#retail-ai-inc/bean/v3#g; s#labstack/echo/v4#labstack/echo/v5#g; s#labstack/echo-contrib/#labstack/echo-contrib/v5/#g; s/(?<![\*\w.])echo\.Context\b/*echo.Context/g; s#\becho\.Map\b#map[string]any#g'
+find . -type f -name '*.go' -not -path './vendor/*' -print0 | xargs -0 perl -pi -e 's#retail-ai-inc/bean/v2\b#retail-ai-inc/bean/v3#g; s#labstack/echo/v4#labstack/echo/v5#g; s#github\.com/go-redis/redis/v8\b#github.com/redis/go-redis/v9#g; s#labstack/echo-contrib/#labstack/echo-contrib/v5/#g; s/(?<![\*\w.])echo\.Context\b/*echo.Context/g; s#\becho\.Map\b#map[string]any#g'
 ```
 
 它完成了：
@@ -86,6 +88,7 @@ find . -type f -name '*.go' -not -path './vendor/*' -print0 | xargs -0 perl -pi 
 | `github.com/retail-ai-inc/bean/v2/...` | `github.com/retail-ai-inc/bean/v3/...` |
 | `github.com/labstack/echo/v4` | `github.com/labstack/echo/v5` |
 | `github.com/labstack/echo-contrib/xxx` | `github.com/labstack/echo-contrib/v5/xxx` |
+| `github.com/go-redis/redis/v8` | `github.com/redis/go-redis/v9` |
 | `func(c echo.Context) error` | `func(c *echo.Context) error` |
 | `echo.Map{...}` | `map[string]any{...}` |
 
@@ -529,7 +532,12 @@ v2 用一个全局中间件在每个请求上遍历全部路由、自行匹配�
 
 ### 6.5 数据库与缓存
 
-#### 6.5.1 Redis 方法修复
+#### 6.5.1 Redis 客户端升级与方法修复
+
+- **变化**：客户端从 go-redis v8 迁移到 `github.com/redis/go-redis/v9` v9.24.0；这是客户端升级，不代表必须升级 Redis 服务器。
+- **代码兼容**：bean 公开 API 中的 `Pipeliner`、`Cmder`、`Script`、`UniversalClient` 均来自 v9，下游的导入、回调、接口和测试替身不能混用 v8 类型。`ZAdd(ctx, key, ...*redis.Z)` 改为 `ZAdd(ctx, key, ...redis.Z)`，相应切片改为 `[]redis.Z`；`GeoAdd` 仍接收 `...*redis.GeoLocation`，不要一并改成值。自定义 hook 的 `BeforeProcess` / `AfterProcess`、`BeforeProcessPipeline` / `AfterProcessPipeline` 需改为实现 `DialHook`、`ProcessHook`、`ProcessPipelineHook`，用包装并调用 `next` 的方式保留前后处理。
+- **连接行为**：v9 默认协商 RESP3；服务器以 Redis 错误拒绝 `HELLO` 时回退 RESP2。初始化还会发送 `CLIENT SETINFO`，不支持它的 Redis 错误会被忽略；maintenance notifications 默认 `auto`，不支持时自动停用。这些正常回退不等于所有旧服务器或代理都兼容，网络超时、断连或异常协议响应仍可能使连接失败。
+- **需要做什么**：在实际 Redis / 代理环境验证连接、pipeline 和 Lua；尤其核对原始 `Do` / Lua 返回值的形状与类型断言（RESP2 / RESP3 可能不同），以及自定义超时和连接池设置的 v9 字段、默认值与语义。只有确认具体兼容问题后，才针对相关客户端调整 `Protocol`、`DisableIdentity` 或 `MaintNotificationsConfig`，不要全局关闭这些功能。
 
 | 方法 | v2 的问题 | v3 |
 | --- | --- | --- |
@@ -674,7 +682,8 @@ v2 用一个全局中间件在每个请求上遍历全部路由、自行匹配�
 
 - [ ] Go 版本 ≥ 1.27
 - [ ] 执行第 3 节的批量替换
-- [ ] `go.mod` 中只保留 `bean/v3`、`echo/v5`、`echo-contrib/v5`，并执行 `go mod tidy`
+- [ ] `go.mod` 中直接依赖改为 `bean/v3`、`echo/v5`、`echo-contrib/v5`、`github.com/redis/go-redis/v9` v9.24.0，移除对应旧版直接依赖，并执行 `go mod tidy`
+- [ ] Redis 公开 API 使用 v9 类型，调整 `ZAdd` 参数和自定义 hook；`GeoAdd` 保留指针参数（见 6.5.1）
 - [ ] 日志改为 slog 写法（`Debugf` 等可暂时保留，已废弃）；`Error(err)` 这类非 string 消息的调用需要修改
 - [ ] 检查所有 `*echo.HTTPError` 类型断言，改用 `echo.StatusCode(err)` / `echo.HTTPStatusCoder`
 - [ ] 自定义 `b.Echo.HTTPErrorHandler` 调换参数顺序
@@ -702,6 +711,7 @@ v2 用一个全局中间件在每个请求上遍历全部路由、自行匹配�
 
 **运行验证**
 
+- [ ] 在实际 Redis / 代理环境验证连接、pipeline、原始 `Do` / Lua 返回值，并核对自定义超时与连接池设置；区分正常协商回退和连接失败（见 6.5.1）
 - [ ] 检查启动日志中是否有 `route is not registered because its method is not listed in http.allowedMethod` 警告
 - [ ] 启动服务，验证 404 / 405 / 500 / 超时的响应和访问日志
 - [ ] 有长时间运行的异步任务的服务：确认优雅关停的时间足够（见 6.6）
