@@ -38,6 +38,32 @@ import (
 	"github.com/retail-ai-inc/bean/v3/trace"
 )
 
+func TestResultPoolKeepsSuccessAfterError(t *testing.T) {
+	previousConfig := config.Bean
+	config.Bean = &config.Config{}
+	t.Cleanup(func() { config.Bean = previousConfig })
+	for _, collectErrors := range []bool{false, true} {
+		t.Run(fmt.Sprint(collectErrors), func(t *testing.T) {
+			var opts []sync.ResultPoolOption
+			if collectErrors {
+				opts = append(opts, sync.WithCollectErroredRlts())
+			}
+			p := sync.NewResultPool[int](context.Background(), opts...)
+			p.Go(func(context.Context) (int, error) { return 1, fmt.Errorf("task failed") })
+			p.Go(func(context.Context) (int, error) { return 2, nil })
+			p.Go(func(context.Context) (int, error) { return 3, nil })
+			got, err := p.Wait()
+			want := []int{2, 3}
+			if collectErrors {
+				want = []int{1, 2, 3}
+			}
+			if err == nil || !reflect.DeepEqual(got, want) {
+				t.Fatalf("Wait() = %v, %v; want %v and an error", got, err, want)
+			}
+		})
+	}
+}
+
 func Test_ResultPool(t *testing.T) {
 	config.Bean = &config.Config{
 		Sentry: config.Sentry{

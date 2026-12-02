@@ -2,7 +2,7 @@
 package gopher
 
 import (
-	"log"
+	"fmt"
 	"sync"
 
 	// msentry "{{ .PkgPath }}/packages/sentry"
@@ -15,20 +15,6 @@ import (
 	"github.com/spf13/cobra"
 )
 
-type gopherRepositories struct {
-	// TODO: You can add your repositories here
-
-	// helloRepo        repositories.HelloRepository
-	// worldRepo        repositories.WorldRepository
-}
-
-type gopherServices struct {
-	// TODO: You can add your services here
-
-	// helloSvc         services.HelloService
-	// worldSvc         services.WorldService
-}
-
 var GopherCmd = &cobra.Command{
 	Use:   "gopher [command]",
 	Short: "This command requires a sub command parameter of your own.",
@@ -37,9 +23,14 @@ var GopherCmd = &cobra.Command{
 
 var b *bean.Bean
 var once sync.Once
+var initErr error
 
-func initBean(isInitDB ...bool) *bean.Bean {
+func initBean(isInitDB ...bool) (*bean.Bean, error) {
 	once.Do(func() {
+		if config.Bean == nil {
+			initErr = bean.ErrConfigNotLoaded
+			return
+		}
 		// Prepare sentry options before initialize bean.
 		if config.Bean.Sentry.On {
 			config.Bean.Sentry.ClientOptions = &sentry.ClientOptions{
@@ -56,7 +47,8 @@ func initBean(isInitDB ...bool) *bean.Bean {
 		var err error
 		b, err = bean.New()
 		if err != nil {
-			log.Fatalf("Failed to initialize bean: %v", err)
+			initErr = fmt.Errorf("initialize bean: %w", err)
+			return
 		}
 		b.Echo.AcquireContext().Reset(nil, nil)
 
@@ -68,9 +60,18 @@ func initBean(isInitDB ...bool) *bean.Bean {
 
 		// Init DB dependency.
 		if len(isInitDB) == 0 || isInitDB[0] {
-			b.InitDB()
+			if err := b.InitDB(); err != nil {
+				initErr = fmt.Errorf("initialize databases: %w", err)
+			}
 		}
 	})
 
-	return b
+	return b, initErr
+}
+
+func Shutdown() error {
+	if b == nil {
+		return nil
+	}
+	return b.ShutdownAll()
 }

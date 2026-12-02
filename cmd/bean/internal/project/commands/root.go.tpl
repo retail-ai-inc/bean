@@ -2,6 +2,7 @@
 package commands
 
 import (
+	"fmt"
 	"log"
 	"os"
 
@@ -24,7 +25,11 @@ var rootCmd = &cobra.Command{
 func Execute() {
 	
 	err := rootCmd.Execute()
-	if err != nil {
+	shutdownErr := gopher.Shutdown()
+	if shutdownErr != nil {
+		fmt.Fprintf(os.Stderr, "failed to shut down gopher: %v\n", shutdownErr)
+	}
+	if err != nil || shutdownErr != nil {
 		os.Exit(1)
 	}
 }

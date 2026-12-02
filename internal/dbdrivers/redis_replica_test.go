@@ -65,15 +65,16 @@ func TestReadWithFallback_ReplicaDown(t *testing.T) {
 	got, err := conn.GetString(ctx, "k")
 	require.NoError(t, err)
 	assert.Equal(t, "from-primary", got)
-	afterFirst := dials.Load() // go-redis may retry the dial a few times
-	require.Positive(t, afterFirst)
-
-	for range 3 {
+	// v9 retries dialing inside the pool independently of command MaxRetries.
+	// Keep those defaults and verify that Bean skips the failed replica on subsequent reads.
+	firstReadDials := dials.Load()
+	require.Positive(t, firstReadDials)
+	for range 2 {
 		got, err := conn.GetString(ctx, "k")
 		require.NoError(t, err)
 		assert.Equal(t, "from-primary", got)
+		assert.Equal(t, firstReadDials, dials.Load(), "the replica must be skipped after the first connection error")
 	}
-	assert.Equal(t, afterFirst, dials.Load(), "the replica must be skipped after the first connection error")
 }
 
 func TestShouldReadFromPrimary(t *testing.T) {
