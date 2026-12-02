@@ -30,8 +30,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/go-redis/redis/v8"
 	"github.com/pkg/errors"
+	"github.com/redis/go-redis/v9"
 	"github.com/retail-ai-inc/bean/v2/aes"
 	"gorm.io/gorm"
 )
