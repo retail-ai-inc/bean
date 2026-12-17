@@ -1,7 +1,6 @@
 package main
 
 import (
-	"crypto/sha256"
 	"crypto/subtle"
 	"errors"
 	"flag"
@@ -86,11 +85,11 @@ func run() error {
 }
 
 func authenticate(apiKey string) echo.MiddlewareFunc {
-	expected := sha256.Sum256([]byte(apiKey))
+	expected := []byte(apiKey)
 	return func(next echo.HandlerFunc) echo.HandlerFunc {
 		return func(c echo.Context) error {
-			provided := sha256.Sum256([]byte(c.Request().Header.Get("X-API-Key")))
-			if subtle.ConstantTimeCompare(provided[:], expected[:]) != 1 {
+			provided := []byte(c.Request().Header.Get("X-API-Key"))
+			if len(expected) == 0 || subtle.ConstantTimeCompare(provided, expected) != 1 {
 				return echo.NewHTTPError(http.StatusUnauthorized, "invalid API key")
 			}
 			// In a real service, resolve the verified credential to its client/tenant ID.
