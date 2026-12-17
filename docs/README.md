@@ -30,6 +30,7 @@ A web framework written in GO on-top of `echo` to ease your application developm
     - [Listing routes using the route list command](#listing-routes-using-the-route-list-command)
   - [Make your own Commands](#make-your-own-commands)
   - [Local K/V Memorystore](#local-kv-memorystore)
+  - [Distributed Rate Limiting](#distributed-rate-limiting)
   - [Useful Helper Functions](#useful-helper-functions)
   - [Bean Config](#bean-config)
   - [TenantAlterDbHostParam](#tenantalterdbhostparam)
@@ -178,7 +179,7 @@ Bean has a pre-builtin logging system. If you open the `env.json` file from your
 
 | Area          | Location                                                                                | Typical log content                                                                                                                            |
 | ------------- | --------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------- |
-| Inbound HTTP  | `packages/bean/internal/middleware` (`AccessLoggerWithConfig`)                          | `ACCESS` / `DUMP`: `request_body`, `response_body`, headers map, etc.                                                                          |
+| Inbound HTTP  | `packages/bean/middleware` (`AccessLoggerWithConfig`)                                   | `ACCESS` / `DUMP`: `request_body`, `response_body`, headers map, etc.                                                                          |
 | Outbound HTTP | `packages/bean/transport/http` (`LoggingTransport`)                                     | `OUTBOUND_API`: `request_body`, `response_body` (when the transport’s body dump option is on), `request_header` / `response_header` maps, etc. |
 | Elsewhere     | Any code calling `log.Logger()` (or the same `AccessLogger`) `TraceInfo` / `TraceError` | Same recursive masking on the `fields` map for that entry.                                                                                     |
 
@@ -308,6 +309,12 @@ func helloWorld(h string) error {
 ```
 
 Now, compile your project and run the command as `./myproject gopher helloworld`. The command will just print the `hellow world`.
+
+## Distributed Rate Limiting
+
+Enable `limiter` in `env.json`, then register `middleware.RateLimiterWithConfig(middleware.RateLimiterConfig{KeyExtractor: extractClientID})` after authentication. The config also accepts an optional `Skipper`. Bean manages the shared TCP binary SDK and shutdown; the application supplies the canonical quota identity and response format.
+
+See [Rate limiting](RATE-LIMITING.md) for configuration, Kubernetes discovery, custom JSON and fallback behavior, or run the [API example](../examples/rate-limit-api).
 
 ## Local K/V Memorystore
 

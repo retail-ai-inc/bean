@@ -21,3 +21,8 @@ bean
 !bean/
 main
 /vendor
+
+# Local multi-repository development; publish/pin limiter before release.
+/go.work
+/go.work.sum
+/work/
