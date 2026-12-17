@@ -320,8 +320,8 @@ func TestLoggingTransportRoundTripBodies(t *testing.T) {
 			}
 
 			if !tt.nilBodies {
-				defer got.Body.Close()
-				defer req.Body.Close()
+				defer func() { assert.NoError(t, got.Body.Close()) }()
+				defer func() { assert.NoError(t, req.Body.Close()) }()
 
 				if !tt.dump {
 					assert.Zero(t, responseBody.reads, "disabled dumping must not consume the response")
@@ -371,8 +371,8 @@ func TestLoggingTransportRoundTripPartialBodyRead(t *testing.T) {
 	logger := &transportTestLogger{}
 	got, err := NewLoggingTransport(base, logger, LoggingOptions{DumpBody: true}).RoundTrip(req)
 	require.NoError(t, err, "body dump read errors do not replace the base transport result")
-	defer got.Body.Close()
-	defer req.Body.Close()
+	defer func() { assert.NoError(t, got.Body.Close()) }()
+	defer func() { assert.NoError(t, req.Body.Close()) }()
 	require.Len(t, logger.entries, 1)
 	assert.False(t, logger.entries[0].failed)
 	assert.Equal(t, "partial request", logger.entries[0].fields["request_body"])
