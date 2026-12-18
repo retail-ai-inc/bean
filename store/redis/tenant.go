@@ -28,8 +28,8 @@ import (
 	"fmt"
 	"time"
 
-	"github.com/go-redis/redis/v8"
 	"github.com/pkg/errors"
+	"github.com/redis/go-redis/v9"
 	"github.com/retail-ai-inc/bean/v2/internal/dbdrivers"
 	"github.com/retail-ai-inc/bean/v2/trace"
 )

@@ -6,7 +6,7 @@ import (
 	"time"
 
 	"github.com/alicebob/miniredis/v2"
-	"github.com/go-redis/redis/v8"
+	"github.com/redis/go-redis/v9"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -69,49 +69,43 @@ func TestRedisDBConn_SetNX_afterExpiry(t *testing.T) {
 	assert.Equal(t, "v2", got)
 }
 
-
 func Test_connectRedisDB(t *testing.T) {
-	type args struct {
-		password           string
-		host               string
-		port               string
-		dbName             int
-		maxretries         int
-		poolsize           int
-		minIdleConnections int
-		dialTimeout        time.Duration
-		readTimeout        time.Duration
-		writeTimeout       time.Duration
-		poolTimeout        time.Duration
-		readOnly           bool
-		ssl                SSLConfig
-	}
+	t.Parallel()
+
 	tests := []struct {
-		name string
-		args args
+		name     string
+		password string
+		dbName   int
 	}{
-		{
-			name: "success",
-			args: args{
-				password:           "AqNUe43qWL",
-				host:               "34.84.56.20,35.200.65.32,35.243.97.67,35.243.119.218,35.187.198.109,104.198.85.119",
-				port:               "6379",
-				dbName:             0,
-				maxretries:         -2,
-				poolsize:           0,
-				minIdleConnections: 0,
-				dialTimeout:        0,
-				readTimeout:        0,
-				writeTimeout:       0,
-				poolTimeout:        0,
-				readOnly:           false,
-			},
-		},
+		{name: "without authentication"},
+		{name: "with authentication and database", password: "test-password", dbName: 1},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			_, _, _, err := connectRedisDB(tt.args.password, tt.args.host, tt.args.port, tt.args.dbName, tt.args.maxretries, tt.args.poolsize, tt.args.minIdleConnections, tt.args.dialTimeout, tt.args.readTimeout, tt.args.writeTimeout, tt.args.poolTimeout, tt.args.readOnly, tt.args.ssl)
-			assert.NoError(t, err)
+			t.Parallel()
+			mr := miniredis.RunT(t)
+			if tt.password != "" {
+				mr.RequireAuth(tt.password)
+			}
+
+			client, dbName, closeConn, err := connectRedisDB(
+				tt.password, mr.Host(), mr.Port(), tt.dbName, -1, 0, 0,
+				time.Second, time.Second, time.Second, time.Second, false, SSLConfig{},
+			)
+			require.NoError(t, err)
+			t.Cleanup(func() { assert.NoError(t, closeConn()) })
+			assert.Equal(t, tt.dbName, dbName)
+
+			ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+			defer cancel()
+			require.NoError(t, client.Set(ctx, "connection:test", "value", 0).Err())
+			value, err := client.Get(ctx, "connection:test").Result()
+			require.NoError(t, err)
+			assert.Equal(t, "value", value)
+			mr.Select(tt.dbName)
+			stored, err := mr.Get("connection:test")
+			require.NoError(t, err)
+			assert.Equal(t, "value", stored)
 		})
 	}
 }
