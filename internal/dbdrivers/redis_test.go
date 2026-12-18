@@ -6,7 +6,7 @@ import (
 	"time"
 
 	"github.com/alicebob/miniredis/v2"
-	"github.com/go-redis/redis/v8"
+	"github.com/redis/go-redis/v9"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -18,6 +18,7 @@ func TestRedisDBConn_SetNX(t *testing.T) {
 	conn := &RedisDBConn{
 		Primary: redis.NewClient(&redis.Options{Addr: mr.Addr()}),
 	}
+	t.Cleanup(func() { _ = conn.Primary.Close() })
 	ctx := context.Background()
 	const key = "idempotency:test-key"
 	const value = "first-value"
@@ -51,6 +52,7 @@ func TestRedisDBConn_SetNX_afterExpiry(t *testing.T) {
 	conn := &RedisDBConn{
 		Primary: redis.NewClient(&redis.Options{Addr: mr.Addr()}),
 	}
+	t.Cleanup(func() { _ = conn.Primary.Close() })
 	ctx := context.Background()
 	const key = "idempotency:expire-key"
 
@@ -69,49 +71,47 @@ func TestRedisDBConn_SetNX_afterExpiry(t *testing.T) {
 	assert.Equal(t, "v2", got)
 }
 
-
 func Test_connectRedisDB(t *testing.T) {
-	type args struct {
-		password           string
-		host               string
-		port               string
-		dbName             int
-		maxretries         int
-		poolsize           int
-		minIdleConnections int
-		dialTimeout        time.Duration
-		readTimeout        time.Duration
-		writeTimeout       time.Duration
-		poolTimeout        time.Duration
-		readOnly           bool
-		ssl                SSLConfig
-	}
-	tests := []struct {
-		name string
-		args args
+	mr := miniredis.RunT(t)
+	const password = "local-test-password"
+	mr.RequireAuth(password)
+	ctx := context.Background()
+
+	for _, tc := range []struct {
+		name     string
+		password string
+		wantErr  string
 	}{
-		{
-			name: "success",
-			args: args{
-				password:           "AqNUe43qWL",
-				host:               "34.84.56.20,35.200.65.32,35.243.97.67,35.243.119.218,35.187.198.109,104.198.85.119",
-				port:               "6379",
-				dbName:             0,
-				maxretries:         -2,
-				poolsize:           0,
-				minIdleConnections: 0,
-				dialTimeout:        0,
-				readTimeout:        0,
-				writeTimeout:       0,
-				poolTimeout:        0,
-				readOnly:           false,
-			},
-		},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			_, _, _, err := connectRedisDB(tt.args.password, tt.args.host, tt.args.port, tt.args.dbName, tt.args.maxretries, tt.args.poolsize, tt.args.minIdleConnections, tt.args.dialTimeout, tt.args.readTimeout, tt.args.writeTimeout, tt.args.poolTimeout, tt.args.readOnly, tt.args.ssl)
-			assert.NoError(t, err)
+		{name: "authenticated", password: password},
+		{name: "missing-password", wantErr: "NOAUTH"},
+		{name: "wrong-password", password: "incorrect", wantErr: "WRONGPASS"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			client, db, closeClient, err := connectRedisDB(
+				tc.password, mr.Host(), mr.Port(), 3, -1, 0, 0,
+				time.Second, time.Second, time.Second, time.Second, false, SSLConfig{},
+			)
+			t.Cleanup(func() { assert.NoError(t, closeClient()) })
+			if tc.wantErr != "" {
+				require.ErrorContains(t, err, tc.wantErr)
+				assert.Nil(t, client)
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, 3, db)
+			require.NoError(t, client.Set(ctx, "isolated", "db3", 0).Err())
+			assert.False(t, mr.DB(0).Exists("isolated"))
+			got, err := mr.DB(3).Get("isolated")
+			require.NoError(t, err)
+			assert.Equal(t, "db3", got)
+
+			zero := redis.NewClient(&redis.Options{Addr: mr.Addr(), Password: password})
+			t.Cleanup(func() { _ = zero.Close() })
+			require.ErrorIs(t, zero.Get(ctx, "isolated").Err(), redis.Nil)
+			require.NoError(t, zero.Set(ctx, "isolated", "db0", 0).Err())
+			got, err = client.Get(ctx, "isolated").Result()
+			require.NoError(t, err)
+			assert.Equal(t, "db3", got)
 		})
 	}
 }
