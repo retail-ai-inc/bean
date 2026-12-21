@@ -7,7 +7,7 @@ require (
 	github.com/alicebob/miniredis/v2 v2.41.0
 	github.com/alphadose/haxmap v1.4.1
 	github.com/fsnotify/fsnotify v1.10.1
-	github.com/getsentry/sentry-go v0.50.0
+	github.com/getsentry/sentry-go v0.50.1
 	github.com/getsentry/sentry-go/echo v0.44.1
 	github.com/go-playground/validator/v10 v10.30.6
 	github.com/go-redis/redis/v8 v8.11.5
