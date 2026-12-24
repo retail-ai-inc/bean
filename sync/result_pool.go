@@ -12,9 +12,15 @@ import (
 	"github.com/sourcegraph/conc/pool"
 )
 
+type resultPoolValue[T any] struct {
+	value  T
+	failed bool
+}
+
 type ResultPool[T any] struct {
-	pool *pool.ResultContextPool[T]
-	span *sentry.Span
+	pool           *pool.ResultContextPool[resultPoolValue[T]]
+	span           *sentry.Span
+	collectErrored bool
 }
 
 type ResultPoolOption func(*resultPoolOptions)
@@ -73,27 +79,27 @@ func NewResultPool[T any](ctx context.Context, opts ...ResultPoolOption) ResultP
 		ctx = span.Context()
 	}
 
-	var pl *pool.ResultContextPool[T]
+	var pl *pool.ResultContextPool[resultPoolValue[T]]
 	if plOpts.pl.cancelOnFirstErr {
-		pl = pool.NewWithResults[T]().WithContext(ctx).WithFirstError().WithCancelOnError()
+		pl = pool.NewWithResults[resultPoolValue[T]]().WithContext(ctx).WithFirstError().WithCancelOnError()
 	} else {
-		pl = pool.NewWithResults[T]().WithErrors().WithContext(ctx)
+		pl = pool.NewWithResults[resultPoolValue[T]]().WithErrors().WithContext(ctx)
 	}
-	if plOpts.collectErroredRlts {
-		pl = pl.WithCollectErrored()
-	}
+	// Filter locally: conc's error filtering can discard successful trailing results.
+	pl = pl.WithCollectErrored()
 	if plOpts.pl.max > 0 {
 		pl.WithMaxGoroutines(plOpts.pl.max)
 	}
 
 	return ResultPool[T]{
-		pool: pl,
-		span: span,
+		pool:           pl,
+		span:           span,
+		collectErrored: plOpts.collectErroredRlts,
 	}
 }
 
 func (p *ResultPool[T]) Go(f func(ctx context.Context) (T, error)) {
-	p.pool.Go(func(ctx context.Context) (v T, err error) {
+	p.pool.Go(func(ctx context.Context) (result resultPoolValue[T], err error) {
 		// recover the panic
 		var catcher panics.Catcher
 		defer func() {
@@ -101,18 +107,15 @@ func (p *ResultPool[T]) Go(f func(ctx context.Context) (T, error)) {
 				err = r.AsError()
 				capturePanic(ctx, err)
 			}
+			result.failed = err != nil
 		}()
 
 		// execute the task and catch panic if any
 		catcher.Try(func() {
-			v, err = f(ctx)
+			result.value, err = f(ctx)
 		})
 
-		if err != nil {
-			return v, err
-		}
-
-		return v, nil
+		return result, err
 	})
 }
 
@@ -123,5 +126,12 @@ func (p *ResultPool[T]) Wait() ([]T, error) {
 		}
 	}()
 
-	return p.pool.Wait()
+	results, err := p.pool.Wait()
+	var values []T
+	for _, result := range results {
+		if p.collectErrored || !result.failed {
+			values = append(values, result.value)
+		}
+	}
+	return values, err
 }

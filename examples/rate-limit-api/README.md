@@ -1,6 +1,6 @@
 # Rate-limited API
 
-Run from this Bean checkout with Go 1.26.12 (or Go 1.27.5 or newer on the 1.27 branch). This middleware API requires the current Bean checkout; the SDK and server use published limiter v0.3.0.
+Run from this Bean checkout with Go 1.27 or newer. This middleware API requires the current Bean checkout; the SDK and server use published limiter v0.3.0.
 
 Start the released limiter server with the example's `limiter`/`admin` settings:
 

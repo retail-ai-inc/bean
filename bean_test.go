@@ -37,10 +37,10 @@ import (
 	"time"
 
 	"github.com/go-playground/validator/v10"
-	"github.com/labstack/echo/v4"
-	"github.com/retail-ai-inc/bean/v2/config"
-	"github.com/retail-ai-inc/bean/v2/internal/route"
-	"github.com/retail-ai-inc/bean/v2/middleware"
+	"github.com/labstack/echo/v5"
+	"github.com/retail-ai-inc/bean/v3/config"
+	berror "github.com/retail-ai-inc/bean/v3/error"
+	"github.com/retail-ai-inc/bean/v3/middleware"
 	"github.com/retail-ai-inc/limiter/client"
 	"github.com/retail-ai-inc/limiter/discovery"
 	"github.com/spf13/viper"
@@ -51,7 +51,7 @@ func TestBean_UseErrorHandlerFuncs(t *testing.T) {
 	b := &Bean{}
 	assert.Empty(t, b.errorHandlerFuncs)
 
-	b.UseErrorHandlerFuncs(func(err error, c echo.Context) (bool, error) {
+	b.UseErrorHandlerFuncs(func(err error, c *echo.Context) (bool, error) {
 		return true, nil
 	})
 	assert.Equal(t, 1, len(b.errorHandlerFuncs))
@@ -62,7 +62,7 @@ func TestDefaultHTTPErrorHandler(t *testing.T) {
 	b.Echo = echo.New()
 
 	b.UseErrorHandlerFuncs(
-		func(err error, c echo.Context) (bool, error) {
+		func(err error, c *echo.Context) (bool, error) {
 			he, ok := err.(*fakeError)
 			if !ok {
 				return false, nil
@@ -73,7 +73,7 @@ func TestDefaultHTTPErrorHandler(t *testing.T) {
 			})
 			return ok, err
 		},
-		func(_ error, c echo.Context) (bool, error) {
+		func(_ error, c *echo.Context) (bool, error) {
 			err := c.JSON(http.StatusInternalServerError, map[string]interface{}{
 				"errorCode": "default code",
 				"errors":    "default catched!",
@@ -84,10 +84,10 @@ func TestDefaultHTTPErrorHandler(t *testing.T) {
 
 	b.Echo.HTTPErrorHandler = b.DefaultHTTPErrorHandler()
 
-	b.Echo.Any("/fake", func(c echo.Context) error {
+	b.Echo.Any("/fake", func(c *echo.Context) error {
 		return newFakeError("fake error")
 	})
-	b.Echo.Any("/default", func(c echo.Context) error {
+	b.Echo.Any("/default", func(c *echo.Context) error {
 		return echo.NewHTTPError(http.StatusInternalServerError, "default error")
 	})
 
@@ -169,7 +169,7 @@ func TestBean_ServeAt(t *testing.T) {
 			b.Config.HTTP.ShutdownTimeout = tt.fields.sdTimeout
 
 			sleepDur := 3 * time.Second
-			b.Echo.GET("/fake", func(c echo.Context) error {
+			b.Echo.GET("/fake", func(c *echo.Context) error {
 				ctx := c.Request().Context()
 				t.Logf("Sleeping for %v\n", sleepDur)
 				select {
@@ -184,7 +184,7 @@ func TestBean_ServeAt(t *testing.T) {
 			})
 
 			// for ping
-			b.Echo.GET("/", func(c echo.Context) error {
+			b.Echo.GET("/", func(c *echo.Context) error {
 				return c.String(http.StatusOK, "Pong")
 			})
 
@@ -359,11 +359,14 @@ func Test_NewEcho(t *testing.T) {
 			rec := httptest.NewRecorder()
 
 			// Act
-			e, closeEcho := NewEcho()
+			e, closeEcho, err := NewEcho()
+			if err != nil {
+				t.Fatal(err)
+			}
 			defer func() {
 				_ = closeEcho()
 			}()
-			e.GET("/", func(c echo.Context) error {
+			e.GET("/", func(c *echo.Context) error {
 				if err := c.Request().Context().Err(); err != nil {
 					return c.String(http.StatusInternalServerError, "unexpected error before sleep")
 				}
@@ -373,7 +376,6 @@ func Test_NewEcho(t *testing.T) {
 				}
 				return c.String(http.StatusOK, "success")
 			})
-			route.Init(e)
 			e.ServeHTTP(rec, req)
 
 			// Assert
@@ -412,6 +414,53 @@ func setConf(t *testing.T, timeout time.Duration) func() {
 	}
 }
 
+func TestNewEcho_RouterNotFoundAndMethodNotAllowed(t *testing.T) {
+	reset := setConf(t, 0) // allowedMethod: ["GET"]
+	defer reset()
+
+	e, closeEcho, err := NewEcho()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = closeEcho() }()
+
+	b := &Bean{Echo: e}
+	// Same as `ServeAt`: only the default error handler is registered.
+	b.UseErrorHandlerFuncs(berror.DefaultErrorHandlerFunc)
+	e.HTTPErrorHandler = b.DefaultHTTPErrorHandler()
+
+	ok := func(c *echo.Context) error { return c.String(http.StatusOK, "ok") }
+	e.GET("/users", ok)
+	e.POST("/users", ok) // POST is not in allowedMethod: not registered
+	g := e.Group("/api", func(next echo.HandlerFunc) echo.HandlerFunc { return next })
+	g.GET("/items", ok)
+
+	tests := []struct {
+		method, path string
+		wantCode     int
+		wantErrCode  berror.ErrorCode
+	}{
+		{http.MethodGet, "/users", http.StatusOK, ""},
+		{http.MethodGet, "/unknown", http.StatusNotFound, berror.RESOURCE_NOT_FOUND},
+		{http.MethodPost, "/users", http.StatusMethodNotAllowed, berror.METHOD_NOT_ALLOWED},
+		{http.MethodPost, "/api/items", http.StatusMethodNotAllowed, berror.METHOD_NOT_ALLOWED},
+		{http.MethodGet, "/api/unknown", http.StatusNotFound, berror.RESOURCE_NOT_FOUND},
+	}
+	for _, tt := range tests {
+		t.Run(tt.method+" "+tt.path, func(t *testing.T) {
+			req := httptest.NewRequest(tt.method, tt.path, nil)
+			req.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
+			rec := httptest.NewRecorder()
+			e.ServeHTTP(rec, req)
+
+			assert.Equal(t, tt.wantCode, rec.Code)
+			if tt.wantErrCode != "" {
+				assert.Contains(t, rec.Body.String(), `"errorCode":"`+string(tt.wantErrCode)+`"`)
+			}
+		})
+	}
+}
+
 func newRateLimitTestBean(t *testing.T, cfg client.Config) *Bean {
 	t.Helper()
 	limiter, err := middleware.NewRateLimiter(cfg)
@@ -426,7 +475,7 @@ func newRateLimitTestBean(t *testing.T, cfg client.Config) *Bean {
 
 func TestRateLimitDisabled(t *testing.T) {
 	b := newRateLimitTestBean(t, client.Config{})
-	limit, err := middleware.RateLimiterWithConfig(middleware.RateLimiterConfig{KeyExtractor: func(echo.Context) (string, error) {
+	limit, err := middleware.RateLimiterWithConfig(middleware.RateLimiterConfig{KeyExtractor: func(*echo.Context) (string, error) {
 		t.Error("disabled limiter extracted an identity")
 		return "", nil
 	}})
@@ -434,7 +483,7 @@ func TestRateLimitDisabled(t *testing.T) {
 		t.Fatal(err)
 	}
 	b.UseMiddlewares(limit)
-	b.Echo.GET("/", func(c echo.Context) error { return c.NoContent(204) })
+	b.Echo.GET("/", func(c *echo.Context) error { return c.NoContent(204) })
 	w := httptest.NewRecorder()
 	b.Echo.ServeHTTP(w, httptest.NewRequest("GET", "/", nil))
 	if w.Code != 204 {
@@ -446,7 +495,7 @@ func TestRateLimitClosedOnShutdown(t *testing.T) {
 	cfg := client.Config{On: true, Rate: 100, Burst: 20, Discovery: discovery.Config{Type: "static", Targets: []string{"127.0.0.1:1"}}}
 	cfg.LocalFallback.MaxPossibleReplicas = 20
 	b := newRateLimitTestBean(t, cfg)
-	m, err := middleware.RateLimiterWithConfig(middleware.RateLimiterConfig{KeyExtractor: func(echo.Context) (string, error) { return "tenant", nil }})
+	m, err := middleware.RateLimiterWithConfig(middleware.RateLimiterConfig{KeyExtractor: func(*echo.Context) (string, error) { return "tenant", nil }})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -456,16 +505,16 @@ func TestRateLimitClosedOnShutdown(t *testing.T) {
 	}
 	closed := func(err error) bool {
 		var he *echo.HTTPError
-		return errors.As(err, &he) && errors.Is(he.Internal, client.ErrClosed)
+		return errors.As(err, &he) && errors.Is(err, client.ErrClosed)
 	}
 	b.ShutdownSrv = append(b.ShutdownSrv, func() error {
-		if err := invoke(func(c echo.Context) error { return c.NoContent(204) }); closed(err) {
+		if err := invoke(func(c *echo.Context) error { return c.NoContent(204) }); closed(err) {
 			t.Error("SDK was closed before handlers drained")
 		}
 		return nil
 	})
 	b.CleanupDBs = append(b.CleanupDBs, func() error {
-		if err := invoke(func(echo.Context) error { t.Error("closed client admitted request"); return nil }); !closed(err) {
+		if err := invoke(func(*echo.Context) error { t.Error("closed client admitted request"); return nil }); !closed(err) {
 			t.Error("SDK was not closed between drain and database cleanup", err)
 		}
 		return nil
@@ -473,14 +522,14 @@ func TestRateLimitClosedOnShutdown(t *testing.T) {
 	if err := b.ShutdownAll(); err != nil {
 		t.Fatal(err)
 	}
-	if err := invoke(func(echo.Context) error { t.Error("closed client admitted request"); return nil }); !closed(err) {
+	if err := invoke(func(*echo.Context) error { t.Error("closed client admitted request"); return nil }); !closed(err) {
 		t.Fatal("SDK survived shutdown", err)
 	}
 }
 
 func TestRateLimitDecisionAbsent(t *testing.T) {
 	b := newRateLimitTestBean(t, client.Config{})
-	m, err := middleware.RateLimiterWithConfig(middleware.RateLimiterConfig{KeyExtractor: func(echo.Context) (string, error) { return "tenant", nil }})
+	m, err := middleware.RateLimiterWithConfig(middleware.RateLimiterConfig{KeyExtractor: func(*echo.Context) (string, error) { return "tenant", nil }})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -488,7 +537,7 @@ func TestRateLimitDecisionAbsent(t *testing.T) {
 	if _, ok := middleware.RateLimitDecision(c); ok {
 		t.Fatal("uninitialized context had a decision")
 	}
-	if err := b.RateLimiter.Bind(m(func(c echo.Context) error {
+	if err := b.RateLimiter.Bind(m(func(c *echo.Context) error {
 		if _, ok := middleware.RateLimitDecision(c); ok {
 			t.Fatal("disabled middleware created a decision")
 		}
