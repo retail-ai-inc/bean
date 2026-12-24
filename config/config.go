@@ -7,6 +7,7 @@ import (
 
 	"github.com/getsentry/sentry-go"
 	"github.com/retail-ai-inc/bean/v3/internal/dbdrivers"
+	limiterclient "github.com/retail-ai-inc/limiter/client"
 	"github.com/spf13/viper"
 )
 
@@ -14,6 +15,7 @@ import (
 var Bean *Config
 
 type Config struct {
+	Limiter      limiterclient.Config `mapstructure:"limiter"`
 	ProjectName  string
 	Environment  string
 	DebugLogPath string
@@ -140,6 +142,10 @@ func LoadConfig(filename string) (*Config, error) {
 
 	if err := viper.ReadInConfig(); err != nil {
 		return nil, fmt.Errorf("error reading config file, %s", err)
+	}
+	if viper.InConfig("rateLimitClient") {
+		Bean = nil
+		return nil, fmt.Errorf("rateLimitClient has been renamed to limiter; update the configuration")
 	}
 
 	if err := CheckRemovedKeys(); err != nil {
