@@ -1,9 +1,30 @@
-// Copyright The RAI Inc.
-// The RAI Authors
+// MIT License
+
+// Copyright (c) The RAI Authors
+
+// Permission is hereby granted, free of charge, to any person obtaining a copy
+// of this software and associated documentation files (the "Software"), to deal
+// in the Software without restriction, including without limitation the rights
+// to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+// copies of the Software, and to permit persons to whom the Software is
+// furnished to do so, subject to the following conditions:
+
+// The above copyright notice and this permission notice shall be included in all
+// copies or substantial portions of the Software.
+
+// THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+// IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+// FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+// AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+// LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+// OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+// SOFTWARE.
+
 package bean
 
 import (
 	"bytes"
+	"errors"
 	"io"
 	"net"
 	"net/http"
@@ -19,6 +40,9 @@ import (
 	"github.com/labstack/echo/v4"
 	"github.com/retail-ai-inc/bean/v2/config"
 	"github.com/retail-ai-inc/bean/v2/internal/route"
+	"github.com/retail-ai-inc/bean/v2/middleware"
+	"github.com/retail-ai-inc/limiter/client"
+	"github.com/retail-ai-inc/limiter/discovery"
 	"github.com/spf13/viper"
 	"github.com/stretchr/testify/assert"
 )
@@ -385,5 +409,91 @@ func setConf(t *testing.T, timeout time.Duration) func() {
 
 	return func() {
 		config.Bean = originalConf
+	}
+}
+
+func newRateLimitTestBean(t *testing.T, cfg client.Config) *Bean {
+	t.Helper()
+	limiter, err := middleware.NewRateLimiter(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = limiter.Close() })
+	b := &Bean{Echo: echo.New(), Config: config.Config{Limiter: cfg}, RateLimiter: limiter}
+	b.Echo.Use(limiter.Bind)
+	return b
+}
+
+func TestRateLimitDisabled(t *testing.T) {
+	b := newRateLimitTestBean(t, client.Config{})
+	limit, err := middleware.RateLimiterWithConfig(middleware.RateLimiterConfig{KeyExtractor: func(echo.Context) (string, error) {
+		t.Error("disabled limiter extracted an identity")
+		return "", nil
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	b.UseMiddlewares(limit)
+	b.Echo.GET("/", func(c echo.Context) error { return c.NoContent(204) })
+	w := httptest.NewRecorder()
+	b.Echo.ServeHTTP(w, httptest.NewRequest("GET", "/", nil))
+	if w.Code != 204 {
+		t.Fatal(w.Code)
+	}
+}
+
+func TestRateLimitClosedOnShutdown(t *testing.T) {
+	cfg := client.Config{On: true, Rate: 100, Burst: 20, Discovery: discovery.Config{Type: "static", Targets: []string{"127.0.0.1:1"}}}
+	cfg.LocalFallback.MaxPossibleReplicas = 20
+	b := newRateLimitTestBean(t, cfg)
+	m, err := middleware.RateLimiterWithConfig(middleware.RateLimiterConfig{KeyExtractor: func(echo.Context) (string, error) { return "tenant", nil }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	invoke := func(next echo.HandlerFunc) error {
+		c := b.Echo.NewContext(httptest.NewRequest("GET", "/", nil), httptest.NewRecorder())
+		return b.RateLimiter.Bind(m(next))(c)
+	}
+	closed := func(err error) bool {
+		var he *echo.HTTPError
+		return errors.As(err, &he) && errors.Is(he.Internal, client.ErrClosed)
+	}
+	b.ShutdownSrv = append(b.ShutdownSrv, func() error {
+		if err := invoke(func(c echo.Context) error { return c.NoContent(204) }); closed(err) {
+			t.Error("SDK was closed before handlers drained")
+		}
+		return nil
+	})
+	b.CleanupDBs = append(b.CleanupDBs, func() error {
+		if err := invoke(func(echo.Context) error { t.Error("closed client admitted request"); return nil }); !closed(err) {
+			t.Error("SDK was not closed between drain and database cleanup", err)
+		}
+		return nil
+	})
+	if err := b.ShutdownAll(); err != nil {
+		t.Fatal(err)
+	}
+	if err := invoke(func(echo.Context) error { t.Error("closed client admitted request"); return nil }); !closed(err) {
+		t.Fatal("SDK survived shutdown", err)
+	}
+}
+
+func TestRateLimitDecisionAbsent(t *testing.T) {
+	b := newRateLimitTestBean(t, client.Config{})
+	m, err := middleware.RateLimiterWithConfig(middleware.RateLimiterConfig{KeyExtractor: func(echo.Context) (string, error) { return "tenant", nil }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := b.Echo.NewContext(httptest.NewRequest("GET", "/", nil), httptest.NewRecorder())
+	if _, ok := middleware.RateLimitDecision(c); ok {
+		t.Fatal("uninitialized context had a decision")
+	}
+	if err := b.RateLimiter.Bind(m(func(c echo.Context) error {
+		if _, ok := middleware.RateLimitDecision(c); ok {
+			t.Fatal("disabled middleware created a decision")
+		}
+		return nil
+	}))(c); err != nil {
+		t.Fatal(err)
 	}
 }

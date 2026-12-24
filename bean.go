@@ -54,11 +54,11 @@ import (
 	"github.com/retail-ai-inc/bean/v2/internal/binder"
 	"github.com/retail-ai-inc/bean/v2/internal/dbdrivers"
 	"github.com/retail-ai-inc/bean/v2/internal/gopool"
-	"github.com/retail-ai-inc/bean/v2/internal/middleware"
 	"github.com/retail-ai-inc/bean/v2/internal/regex"
 	broute "github.com/retail-ai-inc/bean/v2/internal/route"
 	"github.com/retail-ai-inc/bean/v2/internal/validator"
 	blog "github.com/retail-ai-inc/bean/v2/log"
+	"github.com/retail-ai-inc/bean/v2/middleware"
 	"github.com/retail-ai-inc/bean/v2/store/memory"
 	"github.com/retail-ai-inc/bean/v2/trace"
 	"github.com/rs/dnscache"
@@ -82,6 +82,7 @@ type DBDeps struct {
 }
 
 type Bean struct {
+	RateLimiter       *middleware.RateLimiter
 	DBConn            *DBDeps
 	Echo              *echo.Echo
 	BeforeServe       func()
@@ -161,14 +162,23 @@ func New() *Bean {
 		log.Fatal("config is not loaded")
 	}
 
+	rateLimiter, err := middleware.NewRateLimiter(config.Bean.Limiter)
+	if err != nil {
+		log.Fatalf("invalid limiter configuration: %v", err)
+	}
+
 	// Create a new echo instance
 	e, closeEcho := NewEcho()
 
 	b := &Bean{
-		Echo:     e,
-		Validate: validatorV10.New(),
-		Config:   *config.Bean,
+		RateLimiter: rateLimiter,
+		Echo:        e,
+		Validate:    validatorV10.New(),
+		Config:      *config.Bean,
 	}
+
+	// Bind the rate limiter middleware to the echo instance
+	e.Use(rateLimiter.Bind)
 
 	// If `NetHttpFastTransporter` is on from env.json then initialize it.
 	if config.Bean.NetHttpFastTransporter.On {
@@ -620,6 +630,11 @@ func (b *Bean) ShutdownAll() error {
 	// Close the server related resources first.
 	if srvErr := b.Shutdown(); srvErr != nil {
 		err = errors.Join(err, srvErr)
+	}
+
+	// Keep the limiter client alive until in-flight HTTP handlers have drained.
+	if limiterErr := b.RateLimiter.Close(); limiterErr != nil {
+		err = errors.Join(err, limiterErr)
 	}
 
 	// Close the database related resources next.

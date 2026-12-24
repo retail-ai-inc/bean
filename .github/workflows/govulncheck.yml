@@ -33,7 +33,7 @@ jobs:
       - name: Run govulncheck (SARIF)
         uses: golang/govulncheck-action@v1
         with:
-          go-version-input: '1.26.x'  # Latest 1.26 patch, same as the golang:1.26 build images
+          go-version-input: '1.26.12' # Includes the GO-2026-7052 standard-library fix
           go-package: './...'         # Scans all packages in the current module
           output-format: 'sarif'
           output-file: 'vulns.sarif'
