@@ -188,6 +188,56 @@ func TestProcessCSV_ContextCanceled(t *testing.T) {
 	assert.ErrorIs(t, err, context.Canceled)
 }
 
+func TestProcessCSV_FinalBatchCancellation(t *testing.T) {
+	for _, cause := range []error{nil, errors.New("import canceled")} {
+		name := "context.Canceled"
+		if cause != nil {
+			name = "custom cause"
+		}
+		t.Run(name, func(t *testing.T) {
+			ctx, cancel := context.WithCancelCause(context.Background())
+			defer cancel(nil)
+			calls := 0
+			err := ProcessCSV(ctx, strings.NewReader("one\n"), CSVOptions{Workers: 1},
+				func(context.Context, CSVBatch) error {
+					calls++
+					cancel(cause)
+					return nil
+				})
+			require.Equal(t, 1, calls)
+			assert.ErrorIs(t, err, context.Cause(ctx))
+		})
+	}
+}
+
+func TestProcessCSV_FinalBatchErrorTakesPriority(t *testing.T) {
+	ctx, cancel := context.WithCancelCause(context.Background())
+	defer cancel(nil)
+	cause := errors.New("import canceled")
+	want := errors.New("insert failed")
+	err := ProcessCSV(ctx, strings.NewReader("one\n"), CSVOptions{Workers: 1},
+		func(context.Context, CSVBatch) error {
+			cancel(cause)
+			return want
+		})
+	assert.ErrorIs(t, err, want)
+	assert.NotErrorIs(t, err, cause)
+}
+
+func TestProcessCSV_CanceledEmptyInput(t *testing.T) {
+	for _, input := range []string{"", "header\n"} {
+		ctx, cancel := context.WithCancelCause(context.Background())
+		cause := errors.New("already canceled")
+		cancel(cause)
+		err := ProcessCSV(ctx, strings.NewReader(input), CSVOptions{HasHeader: true},
+			func(context.Context, CSVBatch) error {
+				t.Error("a canceled import must not call the handler")
+				return nil
+			})
+		assert.ErrorIs(t, err, cause)
+	}
+}
+
 func TestProcessCSV_ParseError(t *testing.T) {
 	input := "a,b\nc,d\ne,f,g\n" // the third record has a different number of fields
 

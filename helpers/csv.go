@@ -183,7 +183,11 @@ func ProcessCSV(ctx context.Context, r io.Reader, opts CSVOptions, handle func(c
 		})
 	}
 
-	return g.Wait()
+	if err := g.Wait(); err != nil {
+		return err
+	}
+	// Wait cancels the derived context even on success, so check the parent context instead.
+	return context.Cause(ctx)
 }
 
 // ProcessCSVFile opens the file at path and processes it with `ProcessCSV`.

@@ -46,7 +46,9 @@ import (
 	"github.com/labstack/echo-contrib/v5/echoprometheus"
 	"github.com/labstack/echo/v5"
 	echomiddleware "github.com/labstack/echo/v5/middleware"
+	"github.com/panjf2000/ants/v2"
 	pkgerrors "github.com/pkg/errors"
+	"github.com/prometheus/client_golang/prometheus"
 	"github.com/retail-ai-inc/bean/v3/config"
 	"github.com/retail-ai-inc/bean/v3/echoview"
 	berror "github.com/retail-ai-inc/bean/v3/error"
@@ -306,7 +308,11 @@ func NewEcho() (*echo.Echo, func() error, error) {
 	if err != nil {
 		return fail(fmt.Errorf("invalid http.bodyLimit: %w", err))
 	}
-	e.Use(echomiddleware.BodyLimit(bodyLimit))
+	bodyLimitMiddleware, err := (echomiddleware.BodyLimitConfig{LimitBytes: bodyLimit}).ToMiddleware()
+	if err != nil {
+		return fail(fmt.Errorf("invalid http.bodyLimit: %w", err))
+	}
+	e.Use(bodyLimitMiddleware)
 
 	// CORS initialization and support only HTTP methods which are configured under `http.allowedMethod` parameters in `env.json`.
 	e.Use(echomiddleware.CORSWithConfig(echomiddleware.CORSConfig{
@@ -420,8 +426,11 @@ func NewEcho() (*echo.Echo, func() error, error) {
 		if err != nil {
 			return fail(fmt.Errorf("prometheus initialization failed: %w", err))
 		}
+		// Keep middleware collectors local to avoid duplicate registration across instances.
+		registry := prometheus.NewRegistry()
 		conf := echoprometheus.MiddlewareConfig{
-			Skipper: skipper,
+			Registerer: registry,
+			Skipper:    skipper,
 			// 404 requests (unknown routes) now pass through the middleware chain; use one `url` label for
 			// all of them instead of the request path to avoid unbounded label cardinality.
 			DoNotUseRequestPathFor404: true,
@@ -429,8 +438,22 @@ func NewEcho() (*echo.Echo, func() error, error) {
 		if config.Bean.Prometheus.Subsystem != "" {
 			conf.Subsystem = config.Bean.Prometheus.Subsystem
 		}
-		e.Use(echoprometheus.NewMiddlewareWithConfig(conf))
-		e.GET(metricsPath, echoprometheus.NewHandler())
+		metricsMiddleware, err := conf.ToMiddleware()
+		if err != nil {
+			return fail(fmt.Errorf("prometheus initialization failed: %w", err))
+		}
+		e.Use(metricsMiddleware)
+		// Preserve global Go, process and application metrics; keep handler instrumentation local too.
+		metricsGatherer := struct {
+			prometheus.Gatherer
+			prometheus.Registerer
+		}{
+			Gatherer:   prometheus.Gatherers{registry, prometheus.DefaultGatherer},
+			Registerer: registry,
+		}
+		e.GET(metricsPath, echoprometheus.NewHandlerWithConfig(echoprometheus.HandlerConfig{
+			Gatherer: metricsGatherer,
+		}))
 	}
 
 	// IMPORTANT: Register `Recover` after (= inside) the middlewares above, so that a panic is turned into an
@@ -438,10 +461,13 @@ func NewEcho() (*echo.Echo, func() error, error) {
 	// request is not counted in the metrics at all.
 	e.Use(middleware.Recover())
 
-	// Register goroutine pool. Register the release first so the pools are released on error too.
-	// The default pool is released on shutdown: reopen it if a previous instance released it.
-	gopool.RebootDefaultPool()
-	closes = append(closes, gopool.ReleaseAllPools(config.Bean.AsyncPoolReleaseTimeout))
+	// Rollback and shutdown release only this instance's pools; live instances retain the shared default pool.
+	ownedPools := make(map[string]*ants.Pool)
+	releasePools := gopool.ReleasePools(ownedPools, config.Bean.AsyncPoolReleaseTimeout)
+	releaseDefault := gopool.AcquireDefaultPool(config.Bean.AsyncPoolReleaseTimeout)
+	closes = append(closes, func() error {
+		return errors.Join(releasePools(), releaseDefault())
+	})
 	if len(config.Bean.AsyncPool) > 0 {
 		for _, asyncPool := range config.Bean.AsyncPool {
 			if asyncPool.Name == "" {
@@ -457,6 +483,7 @@ func NewEcho() (*echo.Echo, func() error, error) {
 				pool.Release()
 				return fail(fmt.Errorf("failed to register goroutine pool %q: %w", asyncPool.Name, err))
 			}
+			ownedPools[asyncPool.Name] = pool
 		}
 	}
 

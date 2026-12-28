@@ -3,6 +3,7 @@ package log
 import (
 	"context"
 	"log/slog"
+	"maps"
 	"path/filepath"
 	"runtime"
 	"time"
@@ -153,10 +154,13 @@ func addAttr(fields map[string]any, groups []string, a slog.Attr) {
 	target := fields
 	for _, g := range groups {
 		next, ok := target[g].(map[string]any)
-		if !ok {
+		if !ok || next == nil {
 			next = map[string]any{}
-			target[g] = next
+		} else {
+			// A group may overlap an Any attribute's map. Copy each level before writing into it.
+			next = maps.Clone(next)
 		}
+		target[g] = next
 		target = next
 	}
 	target[a.Key] = attrValue(a.Value)
