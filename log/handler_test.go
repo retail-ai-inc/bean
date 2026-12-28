@@ -5,8 +5,10 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"log/slog"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -109,6 +111,51 @@ func TestHandler_AttrsAndGroups(t *testing.T) {
 	assert.Equal(t, "api", m["service"])
 	assert.Equal(t, map[string]any{"method": "GET", "path": "/users", "inlined": "yes"}, m["req"])
 	assert.NotContains(t, m, "empty")
+}
+
+func TestHandler_GroupedMapRemainsUnchanged(t *testing.T) {
+	l, buf := newTestLogger(t)
+	original := map[string]any{"keep": "value", "nested": map[string]any{"keep": "nested value"}}
+	grouped := l.With("request", original).WithGroup("request")
+	grouped.Info("outer", "path", "/example")
+	assert.Equal(t, map[string]any{
+		"keep": "value", "nested": map[string]any{"keep": "nested value"}, "path": "/example",
+	}, lastLine(t, buf)["request"])
+
+	grouped.WithGroup("nested").Info("inner", "path", "/nested")
+	assert.Equal(t, map[string]any{
+		"keep": "value", "nested": map[string]any{"keep": "nested value", "path": "/nested"},
+	}, lastLine(t, buf)["request"], "fields from an earlier record must not leak into later records")
+	assert.Equal(t, map[string]any{
+		"keep": "value", "nested": map[string]any{"keep": "nested value"},
+	}, original)
+}
+
+func TestHandler_GroupedNilMap(t *testing.T) {
+	l, buf := newTestLogger(t)
+	var original map[string]any
+	require.NotPanics(t, func() {
+		l.With("request", original).WithGroup("request").Info("nil map", "path", "/example")
+	})
+	assert.Nil(t, original)
+	assert.Equal(t, map[string]any{"path": "/example"}, lastLine(t, buf)["request"])
+}
+
+func TestHandler_GroupedMapConcurrentReuse(t *testing.T) {
+	l, err := NewLogger(io.Discard)
+	require.NoError(t, err)
+	original := map[string]any{"nested": map[string]any{"keep": "value"}}
+	grouped := l.With("request", original).WithGroup("request").WithGroup("nested")
+	var wg sync.WaitGroup
+	for i := range 32 {
+		wg.Go(func() {
+			for range 32 {
+				grouped.Info("concurrent", "worker", i)
+			}
+		})
+	}
+	wg.Wait()
+	assert.Equal(t, map[string]any{"nested": map[string]any{"keep": "value"}}, original)
 }
 
 func TestHandler_Level(t *testing.T) {

@@ -5,7 +5,6 @@ import (
     "encoding/json"
 	"fmt"
 	"os"
-	"sort"
 	"strings"
 
 	"{{ .PkgPath }}/routers"
@@ -68,9 +67,6 @@ func routeList(cmd *cobra.Command, args []string) error {
 		return fmt.Errorf("initialize routes: %w", err)
 	}
 
-	// Consider the allowed methods to display only URI path that's support it.
-	allowedMethod := config.Bean.HTTP.AllowedMethod
-
 	jsonOutput := make([]map[string]interface{}, 0)
 
 	table := tablewriter.NewWriter(os.Stdout)
@@ -80,13 +76,6 @@ func routeList(cmd *cobra.Command, args []string) error {
 
 		// Do not output internal library-related handler info
 		if strings.Contains(r.Name, "glob..func1") || strings.Contains(r.Name, ".init.func1") {
-			continue
-		}
-
-		// XXX: IMPORTANT - `allowedMethod` has to be a sorted slice.
-		i := sort.SearchStrings(allowedMethod, r.Method)
-
-		if i >= len(allowedMethod) || allowedMethod[i] != r.Method {
 			continue
 		}
 

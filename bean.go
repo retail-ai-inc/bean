@@ -46,6 +46,8 @@ import (
 	"github.com/labstack/echo-contrib/v5/echoprometheus"
 	"github.com/labstack/echo/v5"
 	echomiddleware "github.com/labstack/echo/v5/middleware"
+	"github.com/panjf2000/ants/v2"
+	"github.com/prometheus/client_golang/prometheus"
 	"github.com/retail-ai-inc/bean/v3/config"
 	"github.com/retail-ai-inc/bean/v3/echoview"
 	berror "github.com/retail-ai-inc/bean/v3/error"
@@ -54,11 +56,11 @@ import (
 	"github.com/retail-ai-inc/bean/v3/internal/binder"
 	"github.com/retail-ai-inc/bean/v3/internal/dbdrivers"
 	"github.com/retail-ai-inc/bean/v3/internal/gopool"
-	"github.com/retail-ai-inc/bean/v3/internal/middleware"
 	"github.com/retail-ai-inc/bean/v3/internal/regex"
 	"github.com/retail-ai-inc/bean/v3/internal/router"
 	"github.com/retail-ai-inc/bean/v3/internal/validator"
 	blog "github.com/retail-ai-inc/bean/v3/log"
+	"github.com/retail-ai-inc/bean/v3/middleware"
 	"github.com/retail-ai-inc/bean/v3/store/memory"
 	"github.com/retail-ai-inc/bean/v3/trace"
 	"github.com/rs/dnscache"
@@ -82,6 +84,7 @@ type DBDeps struct {
 }
 
 type Bean struct {
+	RateLimiter       *middleware.RateLimiter
 	DBConn            *DBDeps
 	Echo              *echo.Echo
 	BeforeServe       func()
@@ -165,17 +168,27 @@ func New() (*Bean, error) {
 		return nil, ErrConfigNotLoaded
 	}
 
+	rateLimiter, err := middleware.NewRateLimiter(config.Bean.Limiter)
+	if err != nil {
+		return nil, fmt.Errorf("invalid limiter configuration: %w", err)
+	}
+
 	// Create a new echo instance
 	e, closeEcho, err := NewEcho()
 	if err != nil {
+		_ = rateLimiter.Close()
 		return nil, err
 	}
 
 	b := &Bean{
-		Echo:     e,
-		Validate: validatorV10.New(),
-		Config:   *config.Bean,
+		RateLimiter: rateLimiter,
+		Echo:        e,
+		Validate:    validatorV10.New(),
+		Config:      *config.Bean,
 	}
+
+	// Bind the rate limiter middleware to the echo instance
+	e.Use(rateLimiter.Bind)
 
 	// If `NetHttpFastTransporter` is on from env.json then initialize it.
 	if config.Bean.NetHttpFastTransporter.On {
@@ -294,7 +307,11 @@ func NewEcho() (*echo.Echo, func() error, error) {
 	if err != nil {
 		return fail(fmt.Errorf("invalid http.bodyLimit: %w", err))
 	}
-	e.Use(echomiddleware.BodyLimit(bodyLimit))
+	bodyLimitMiddleware, err := (echomiddleware.BodyLimitConfig{LimitBytes: bodyLimit}).ToMiddleware()
+	if err != nil {
+		return fail(fmt.Errorf("invalid http.bodyLimit: %w", err))
+	}
+	e.Use(bodyLimitMiddleware)
 
 	// CORS initialization and support only HTTP methods which are configured under `http.allowedMethod` parameters in `env.json`.
 	e.Use(echomiddleware.CORSWithConfig(echomiddleware.CORSConfig{
@@ -408,8 +425,11 @@ func NewEcho() (*echo.Echo, func() error, error) {
 		if err != nil {
 			return fail(fmt.Errorf("prometheus initialization failed: %w", err))
 		}
+		// Keep middleware collectors local to avoid duplicate registration across instances.
+		registry := prometheus.NewRegistry()
 		conf := echoprometheus.MiddlewareConfig{
-			Skipper: skipper,
+			Registerer: registry,
+			Skipper:    skipper,
 			// 404 requests (unknown routes) now pass through the middleware chain; use one `url` label for
 			// all of them instead of the request path to avoid unbounded label cardinality.
 			DoNotUseRequestPathFor404: true,
@@ -417,8 +437,22 @@ func NewEcho() (*echo.Echo, func() error, error) {
 		if config.Bean.Prometheus.Subsystem != "" {
 			conf.Subsystem = config.Bean.Prometheus.Subsystem
 		}
-		e.Use(echoprometheus.NewMiddlewareWithConfig(conf))
-		e.GET(metricsPath, echoprometheus.NewHandler())
+		metricsMiddleware, err := conf.ToMiddleware()
+		if err != nil {
+			return fail(fmt.Errorf("prometheus initialization failed: %w", err))
+		}
+		e.Use(metricsMiddleware)
+		// Preserve global Go, process and application metrics; keep handler instrumentation local too.
+		metricsGatherer := struct {
+			prometheus.Gatherer
+			prometheus.Registerer
+		}{
+			Gatherer:   prometheus.Gatherers{registry, prometheus.DefaultGatherer},
+			Registerer: registry,
+		}
+		e.GET(metricsPath, echoprometheus.NewHandlerWithConfig(echoprometheus.HandlerConfig{
+			Gatherer: metricsGatherer,
+		}))
 	}
 
 	// IMPORTANT: Register `Recover` after (= inside) the middlewares above, so that a panic is turned into an
@@ -426,10 +460,13 @@ func NewEcho() (*echo.Echo, func() error, error) {
 	// request is not counted in the metrics at all.
 	e.Use(middleware.Recover())
 
-	// Register goroutine pool. Register the release first so the pools are released on error too.
-	// The default pool is released on shutdown: reopen it if a previous instance released it.
-	gopool.RebootDefaultPool()
-	closes = append(closes, gopool.ReleaseAllPools(config.Bean.AsyncPoolReleaseTimeout))
+	// Rollback and shutdown release only this instance's pools; live instances retain the shared default pool.
+	ownedPools := make(map[string]*ants.Pool)
+	releasePools := gopool.ReleasePools(ownedPools, config.Bean.AsyncPoolReleaseTimeout)
+	releaseDefault := gopool.AcquireDefaultPool(config.Bean.AsyncPoolReleaseTimeout)
+	closes = append(closes, func() error {
+		return errors.Join(releasePools(), releaseDefault())
+	})
 	if len(config.Bean.AsyncPool) > 0 {
 		for _, asyncPool := range config.Bean.AsyncPool {
 			if asyncPool.Name == "" {
@@ -445,6 +482,7 @@ func NewEcho() (*echo.Echo, func() error, error) {
 				pool.Release()
 				return fail(fmt.Errorf("failed to register goroutine pool %q: %w", asyncPool.Name, err))
 			}
+			ownedPools[asyncPool.Name] = pool
 		}
 	}
 
@@ -691,6 +729,11 @@ func (b *Bean) ShutdownAll() error {
 	// Close the server related resources first.
 	if srvErr := b.Shutdown(); srvErr != nil {
 		err = errors.Join(err, srvErr)
+	}
+
+	// Keep the limiter client alive until in-flight HTTP handlers have drained.
+	if limiterErr := b.RateLimiter.Close(); limiterErr != nil {
+		err = errors.Join(err, limiterErr)
 	}
 
 	// Close the database related resources next.

@@ -2,22 +2,25 @@ package cmd
 
 import (
 	"bytes"
+	"context"
+	"fmt"
 	"go/ast"
 	"go/format"
 	"go/parser"
 	"go/token"
 	"os"
+	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 	"text/template"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
-// Like TestServiceTemplate, these checks render source templates without invoking
-// go commands, resolving generated-project dependencies, or contacting services.
-func renderProjectTemplate(t *testing.T, name string) *ast.File {
+func renderProjectTemplateSource(t *testing.T, name string) []byte {
 	t.Helper()
 	data, err := os.ReadFile("bean/internal/project/" + name + ".go.tpl")
 	require.NoError(t, err)
@@ -25,8 +28,15 @@ func renderProjectTemplate(t *testing.T, name string) *ast.File {
 	require.NoError(t, err)
 	var buf bytes.Buffer
 	require.NoError(t, tmpl.Execute(&buf, Project{PkgPath: "example.com/app", PkgName: "app", Copyright: "// Test project"}))
-	file, err := parser.ParseFile(token.NewFileSet(), name+".go", buf.Bytes(), parser.AllErrors)
-	require.NoError(t, err, buf.String())
+	return buf.Bytes()
+}
+
+// AST checks render source templates without resolving generated-project dependencies.
+func renderProjectTemplate(t *testing.T, name string) *ast.File {
+	t.Helper()
+	source := renderProjectTemplateSource(t, name)
+	file, err := parser.ParseFile(token.NewFileSet(), name+".go", source, parser.AllErrors)
+	require.NoError(t, err, string(source))
 	return file
 }
 
@@ -145,6 +155,119 @@ func TestProjectRouteTemplate(t *testing.T) {
 	assert.Equal(t, "return json.NewEncoder(os.Stdout).Encode(jsonOutput)", templateNode(t, jsonBranch.Body.List[0]))
 	assert.Equal(t, "return table.Render()", templateNode(t, fn.Body.List[len(fn.Body.List)-1]))
 	assert.Empty(t, templateCalls(t, fn, "log.Fatalf"))
+	assert.Empty(t, templateCalls(t, fn, "sort.SearchStrings"), "registered routes are already filtered by the router")
+}
+
+// Compile and execute the rendered command against the local framework and template dependencies.
+func TestProjectRouteTemplateRuntime(t *testing.T) {
+	root, err := filepath.Abs("..")
+	require.NoError(t, err)
+	dir := t.TempDir()
+	write := func(name string, content []byte) {
+		t.Helper()
+		path := filepath.Join(dir, name)
+		require.NoError(t, os.MkdirAll(filepath.Dir(path), 0o755))
+		require.NoError(t, os.WriteFile(path, content, 0o600))
+	}
+	modSource, err := os.ReadFile("bean/internal/project/go.mod.tpl")
+	require.NoError(t, err)
+	tmpl, err := template.New("go.mod").Parse(string(modSource))
+	require.NoError(t, err)
+	var mod bytes.Buffer
+	require.NoError(t, tmpl.Execute(&mod, Project{PkgPath: "example.com/app"}))
+	fmt.Fprintf(&mod, "\nreplace github.com/retail-ai-inc/bean/v3 => %q\n", root)
+	write("go.mod", mod.Bytes())
+	sums, err := os.ReadFile(filepath.Join(root, "go.sum"))
+	require.NoError(t, err)
+	write("go.sum", sums)
+	write("commands/route.go", renderProjectTemplateSource(t, "commands/route"))
+	write("routers/route.go", []byte(`package routers
+
+import (
+    "net/http"
+    "github.com/labstack/echo/v5"
+    "github.com/retail-ai-inc/bean/v3"
+)
+
+func items(c *echo.Context) error { return c.NoContent(http.StatusOK) }
+func Init(b *bean.Bean, _ bool) error {
+    b.Echo.GET("/items", items)
+    b.Echo.POST("/items", items)
+    return nil
+}
+`))
+	write("commands/route_test.go", []byte(`package commands
+
+import (
+    "encoding/json"
+    "io"
+    "os"
+    "sort"
+    "strings"
+    "testing"
+    "github.com/retail-ai-inc/bean/v3/config"
+    "github.com/spf13/cobra"
+)
+
+var rootCmd = &cobra.Command{Use: "test"}
+
+func TestRouteList(t *testing.T) {
+    cases := []struct {
+        name string
+        methods []string
+    }{
+        {"empty", nil},
+        {"unsorted", []string{"POST", "GET"}},
+        {"lowercase", []string{"post", "get"}},
+        {"whitespace", []string{" POST ", " get "}},
+    }
+    for _, tt := range cases {
+        for _, asJSON := range []bool{true, false} {
+            mode := "table"
+            if asJSON { mode = "json" }
+            t.Run(tt.name+"/"+mode, func(t *testing.T) {
+                originalConfig := config.Bean
+                defer func() { config.Bean = originalConfig }()
+                config.Bean = &config.Config{}
+                config.Bean.HTTP.AllowedMethod = tt.methods
+                isJsonOutput = asJSON
+                out, err := os.CreateTemp(t.TempDir(), "routes")
+                if err != nil { t.Fatal(err) }
+                originalStdout := os.Stdout
+                os.Stdout = out
+                defer func() { os.Stdout = originalStdout; out.Close() }()
+                if err := routeList(&cobra.Command{}, nil); err != nil { t.Fatal(err) }
+                if _, err := out.Seek(0, io.SeekStart); err != nil { t.Fatal(err) }
+                if asJSON {
+                    var routes []struct { Path, Method string }
+                    if err := json.NewDecoder(out).Decode(&routes); err != nil { t.Fatal(err) }
+                    if len(routes) != 2 { t.Fatalf("expected two routes, got %v", routes) }
+                    methods := make([]string, 0, len(routes))
+                    for _, route := range routes {
+                        if route.Path != "/items" { t.Fatalf("unexpected path: %v", route) }
+                        methods = append(methods, route.Method)
+                    }
+                    sort.Strings(methods)
+                    if strings.Join(methods, ",") != "GET,POST" { t.Fatalf("missing methods: %v", methods) }
+                } else {
+                    data, err := io.ReadAll(out)
+                    if err != nil { t.Fatal(err) }
+                    for _, value := range []string{"/items", "GET", "POST"} {
+                        if !strings.Contains(string(data), value) { t.Fatalf("missing %s in %s", value, data) }
+                    }
+                }
+            })
+        }
+    }
+}
+`))
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+	defer cancel()
+	command := exec.CommandContext(ctx, "go", "test", "-mod=mod", "-race", "-count=1", "-timeout=60s", "./commands")
+	command.Dir = dir
+	command.Env = append(os.Environ(), "GOWORK=off")
+	output, err := command.CombinedOutput()
+	require.NoError(t, err, string(output))
 }
 
 func TestProjectGopherTemplate(t *testing.T) {

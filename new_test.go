@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/labstack/echo/v5"
 	"github.com/retail-ai-inc/bean/v3/config"
@@ -54,6 +55,8 @@ func TestNewEcho_InvalidConfigReturnsError(t *testing.T) {
 	}{
 		{"trustIPRange", func(c *config.Config) { c.HTTP.TrustIPRange = []string{"not-an-ip"} }, "invalid http.trustIPRange"},
 		{"bodyLimit", func(c *config.Config) { c.HTTP.BodyLimit = "lots" }, "invalid http.bodyLimit"},
+		{"negative bodyLimit", func(c *config.Config) { c.HTTP.BodyLimit = "-1M" }, "invalid http.bodyLimit"},
+		{"negative binary bodyLimit", func(c *config.Config) { c.HTTP.BodyLimit = "-1MiB" }, "invalid http.bodyLimit"},
 		{"accessLog skip pattern", func(c *config.Config) {
 			c.AccessLog.On = true
 			c.AccessLog.SkipEndpoints = []string{"("}
@@ -69,7 +72,10 @@ func TestNewEcho_InvalidConfigReturnsError(t *testing.T) {
 			tt.modify(conf)
 			useConfig(t, conf)
 
-			e, closeEcho, err := NewEcho()
+			var e *echo.Echo
+			var closeEcho func() error
+			var err error
+			require.NotPanics(t, func() { e, closeEcho, err = NewEcho() })
 			require.Error(t, err)
 			assert.Contains(t, err.Error(), tt.wantErr)
 			assert.Nil(t, e)
@@ -97,6 +103,77 @@ func TestNewEcho_ReleasesPoolsOnError(t *testing.T) {
 
 	_, err = gopool.GetPool("first")
 	assert.Error(t, err, "pools registered before the failure must be released")
+}
+
+func testConfigWithPools(names ...string) *config.Config {
+	conf := validTestConfig()
+	for _, name := range names {
+		conf.AsyncPool = append(conf.AsyncPool, struct {
+			Name       string
+			Size       *int
+			BlockAfter *int
+		}{Name: name})
+	}
+	return conf
+}
+
+func TestNewEcho_FailedStartupPreservesExistingPools(t *testing.T) {
+	for _, timeout := range []time.Duration{0, time.Second} {
+		t.Run(timeout.String(), func(t *testing.T) {
+			conf := testConfigWithPools("existing")
+			conf.AsyncPoolReleaseTimeout = timeout
+			useConfig(t, conf)
+			_, closeFirst, err := NewEcho()
+			require.NoError(t, err)
+			t.Cleanup(func() { require.NoError(t, closeFirst()) })
+			first, err := gopool.GetPool("existing")
+			require.NoError(t, err)
+
+			// The second instance owns one pool before encountering an existing name.
+			secondConf := testConfigWithPools("temporary", "existing")
+			secondConf.AsyncPoolReleaseTimeout = timeout
+			config.Bean = secondConf
+			e, closeSecond, err := NewEcho()
+			require.ErrorContains(t, err, `failed to register goroutine pool "existing"`)
+			assert.Nil(t, e)
+			assert.Nil(t, closeSecond)
+			_, err = gopool.GetPool("temporary")
+			assert.Error(t, err)
+			got, err := gopool.GetPool("existing")
+			require.NoError(t, err)
+			assert.Same(t, first, got)
+			require.NoError(t, first.Submit(func() {}))
+			require.NoError(t, gopool.GetDefaultPool().Submit(func() {}))
+		})
+	}
+}
+
+func TestNewEcho_ShutdownPreservesOtherInstancesPools(t *testing.T) {
+	conf := testConfigWithPools("first-instance")
+	conf.AsyncPoolReleaseTimeout = time.Second
+	useConfig(t, conf)
+	_, closeFirst, err := NewEcho()
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, closeFirst()) })
+
+	secondConf := testConfigWithPools("second-instance")
+	secondConf.AsyncPoolReleaseTimeout = time.Second
+	config.Bean = secondConf
+	_, closeSecond, err := NewEcho()
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, closeSecond()) })
+	second, err := gopool.GetPool("second-instance")
+	require.NoError(t, err)
+
+	require.NoError(t, closeFirst())
+	require.NoError(t, closeFirst(), "closing twice must not affect another instance")
+	_, err = gopool.GetPool("first-instance")
+	assert.Error(t, err)
+	got, err := gopool.GetPool("second-instance")
+	require.NoError(t, err)
+	assert.Same(t, second, got)
+	require.NoError(t, second.Submit(func() {}))
+	require.NoError(t, gopool.GetDefaultPool().Submit(func() {}))
 }
 
 func TestNew_ReinitializesLogger(t *testing.T) {
