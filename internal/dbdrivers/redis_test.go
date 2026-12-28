@@ -2,6 +2,7 @@ package dbdrivers
 
 import (
 	"context"
+	"os"
 	"testing"
 	"time"
 
@@ -114,4 +115,16 @@ func Test_connectRedisDB(t *testing.T) {
 			assert.Equal(t, "db3", got)
 		})
 	}
+}
+
+// Test_connectRedisDBCluster connects to a real Redis cluster when configured.
+func Test_connectRedisDBCluster(t *testing.T) {
+	hosts := os.Getenv("BEAN_TEST_REDIS_CLUSTER_HOSTS")
+	if hosts == "" {
+		t.Skip("BEAN_TEST_REDIS_CLUSTER_HOSTS is not set")
+	}
+	_, _, closeDB, err := connectRedisDB(os.Getenv("BEAN_TEST_REDIS_CLUSTER_PASSWORD"), hosts, "6379", 0,
+		-2, 0, 0, 0, 0, 0, 0, false, SSLConfig{})
+	require.NoError(t, err)
+	assert.NoError(t, closeDB())
 }

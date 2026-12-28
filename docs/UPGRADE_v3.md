@@ -25,15 +25,16 @@ Bean v3 的核心变化是把底层 Web 框架从 **Echo v4** 升级到 **Echo v
 
 | 类别 | 主要内容 | 下游项目需要做什么 | 详见 |
 | --- | --- | --- | --- |
-| 依赖与模块路径 | `bean/v3`、`echo/v5`、`echo-contrib/v5`、sentry-go/echo v0.50+；Go 1.27+ | 更新 `go.mod`，执行批量替换 | [2](#2-环境要求)、[3](#3-升级步骤) |
-| 编译不兼容 | `*echo.Context`、`HTTPError`、`bean.New()` 返回 error、日志 API、Binder / Renderer 签名、路由 API 等 | **必须修改代码** | [4](#4-必须修改的代码) |
+| 依赖与模块路径 | `bean/v3`、`echo/v5`、`echo-contrib/v5`、sentry-go/echo v0.50+、go-redis v9、mongo-driver v2；Go 1.27+ | 更新 `go.mod`，执行批量替换 | [2](#2-环境要求)、[3](#3-升级步骤) |
+| 编译不兼容 | `*echo.Context`、`HTTPError`、`bean.New()` 返回 error、日志 API、Binder / Renderer 签名、路由 API、Redis / MongoDB 驱动类型等 | **必须修改代码**（使用 Mongo 的代码需要按 mongo-driver v2 迁移） | [4](#4-必须修改的代码) |
 | 配置 | `accessLog.bodyDumpMaskParam` 改名；`http` 配置可省略但 `keepAlive` 默认值改变；新增 `debugLogLevel` | **必须修改 `env.json`**（改名），核对默认值 | [5](#5-配置变更envjson) |
 | 日志格式 | 应用日志、Echo 日志与访问日志统一为同一种 JSON 格式，字段名改变 | 调整日志平台的解析规则和告警 | [6.2](#62-日志) |
 | HTTP 响应 | 404 / 405 改由路由判断并增加 `errorMsg`；JSON 请求体错误由 500 改为 400 | 核对依赖响应格式的客户端 | [6.1](#61-http-响应与错误处理) |
 | 安全修复 | 模板渲染跨请求串数据、AES 不校验 MAC、TLS 热加载不校验主机名、JWT 默认校验失效、日志明文记录凭据 | 核对证书、JWT 用法 | [6.4](#64-安全修复) |
 | 数据库与缓存 | Redis 若干方法修复、读副本降级、初始化失败时释放连接、租户配置校验、Mongo 超时 | 核对 `MSetJSON` 用法、集群 `MGet` 返回值 | [6.5](#65-数据库与缓存) |
-| 异步任务与出站请求 | 异步任务保留请求上下文并在池中执行；出站日志不再阻塞流式响应、不再泄漏连接 | 确认出站响应体会被关闭 | [6.6](#66-异步任务)、[6.7](#67-出站请求) |
-| bean CLI | `gen spec`、`test`、`create *` 多处修复 | CI 中 `bean test` 的退出码和报告文件名 | [7](#7-bean-cli-与项目模板) |
+| 异步任务与出站请求 | 异步任务保留请求上下文并统一在池中执行；出站日志不再阻塞流式响应、不再泄漏连接 | 确认出站响应体会被关闭；替换已废弃的 `ExecuteWithTimeout` | [6.6](#66-异步任务)、[6.7](#67-出站请求) |
+| bean CLI | `gen spec`、`test`、`create *` 多处修复；所有命令出错时返回退出码 1；生成的代码经过 gofmt | CI 中 `bean test` 的退出码和报告文件名 | [7](#7-bean-cli-与项目模板) |
+| 废弃的工具函数 | 可由标准库替代的 `helpers` / `str` 函数标记为 Deprecated | 可选：按提示替换 | [6.10](#610-已废弃的工具函数) |
 | 新增功能 | `helpers.ProcessCSV`、`log.WithLevel` 等 | 可选使用 | [8](#8-新增功能) |
 
 ## 2. 环境要求
@@ -47,6 +48,9 @@ Bean v3 的核心变化是把底层 Web 框架从 **Echo v4** 升级到 **Echo v
 | sentry-go/echo | ≤ v0.44.x | **v0.50.0+**（基于 Echo v5） |
 | go-redis | `github.com/go-redis/redis/v8` | `github.com/redis/go-redis/v9` **v9.24.0**（最低 Go 1.26；bean 仍要求 1.27） |
 | gommon | `github.com/labstack/gommon`（日志） | 不再依赖 |
+| Redis 驱动 | `github.com/go-redis/redis/v8` | `github.com/redis/go-redis/v9`，见 [4.13](#413-redis--mongodb-驱动升级) |
+| MongoDB 驱动 | `go.mongodb.org/mongo-driver`（v1） | `go.mongodb.org/mongo-driver/v2`，见 [4.13](#413-redis--mongodb-驱动升级) |
+| `github.com/pkg/errors`、`github.com/json-iterator/go` | 依赖 | 不再依赖，见 [4.14](#414-不再依赖-githubcompkgerrors) |
 
 ## 3. 升级步骤
 
@@ -78,7 +82,7 @@ go install github.com/retail-ai-inc/bean/v3/cmd/bean@latest
 在项目根目录执行以下替换（macOS / Linux 均可用 `perl`）：
 
 ```bash
-find . -type f -name '*.go' -not -path './vendor/*' -print0 | xargs -0 perl -pi -e 's#retail-ai-inc/bean/v2\b#retail-ai-inc/bean/v3#g; s#labstack/echo/v4#labstack/echo/v5#g; s#github\.com/go-redis/redis/v8\b#github.com/redis/go-redis/v9#g; s#labstack/echo-contrib/#labstack/echo-contrib/v5/#g; s/(?<![\*\w.])echo\.Context\b/*echo.Context/g; s#\becho\.Map\b#map[string]any#g'
+find . -type f -name '*.go' -not -path './vendor/*' -print0 | xargs -0 perl -pi -e 's#retail-ai-inc/bean/v2\b#retail-ai-inc/bean/v3#g; s#labstack/echo/v4#labstack/echo/v5#g; s#github\.com/go-redis/redis/v8\b#github.com/redis/go-redis/v9#g; s#labstack/echo-contrib/#labstack/echo-contrib/v5/#g; s/(?<![\*\w.])echo\.Context\b/*echo.Context/g; s#\becho\.Map\b#map[string]any#g; s#go.mongodb.org/mongo-driver/(?!v2/)#go.mongodb.org/mongo-driver/v2/#g'
 ```
 
 它完成了：
@@ -91,6 +95,8 @@ find . -type f -name '*.go' -not -path './vendor/*' -print0 | xargs -0 perl -pi 
 | `github.com/go-redis/redis/v8` | `github.com/redis/go-redis/v9` |
 | `func(c echo.Context) error` | `func(c *echo.Context) error` |
 | `echo.Map{...}` | `map[string]any{...}` |
+| `github.com/go-redis/redis/v8` | `github.com/redis/go-redis/v9`（见 4.13） |
+| `go.mongodb.org/mongo-driver/...` | `go.mongodb.org/mongo-driver/v2/...`（还需要手工修改，见 4.13） |
 
 **第 3 步：修复编译错误**
 
@@ -358,6 +364,32 @@ v2 的 `bean init` 生成的项目中，以下文件需要修改：
 
 也可以用 v3 的 `bean init` 生成一个新项目作为参照。
 
+### 4.13 Redis / MongoDB 驱动升级
+
+bean v3 使用的驱动：
+
+| 驱动 | v2 | v3 |
+| --- | --- | --- |
+| Redis | `github.com/go-redis/redis/v8`（已停止维护） | `github.com/redis/go-redis/v9` |
+| MongoDB | `go.mongodb.org/mongo-driver`（v1） | `go.mongodb.org/mongo-driver/v2` |
+
+`DBDeps` 中的 `MasterRedisDB` / `TenantRedisDBs`（`redis.UniversalClient`）、`store/redis` 返回的 `redis.Pipeliner` / `*redis.Script`，以及 `MasterMongoDB` / `TenantMongoDBs`（`*mongo.Client`）都是新驱动的类型，项目中直接使用这些类型的代码需要迁移：
+
+- **go-redis v9**：基本只需替换 import 路径（第 3 节的命令已包含），常用方法的签名不变。go-redis v9 建立连接时会自动重试拨号。
+- **mongo-driver v2**：除了 import 路径，还需要手工修改，常见的有：
+  - `bson/primitive` 包并入 `bson`：`primitive.ObjectID` → `bson.ObjectID`，`primitive.M` / `primitive.D` → `bson.M` / `bson.D`；
+  - `mongo.Connect(ctx, opts)` → `mongo.Connect(opts)`；
+  - 选项构造函数返回 builder：声明为 `*options.FindOptions` 等类型的变量或参数改为 `*options.FindOptionsBuilder` 等；
+  - `SingleResult.DecodeBytes()` → `Raw()`，`Collection.Distinct` 返回 `*mongo.DistinctResult`。
+
+  完整的变化见官方迁移指南：<https://github.com/mongodb/mongo-go-driver/blob/v2.0.0/docs/migration-2.0.md>。
+
+### 4.14 不再依赖 `github.com/pkg/errors`
+
+bean 内部不再使用 `github.com/pkg/errors`（已归档），附带堆栈的错误改由新增的 `stacktrace.WithStack` 创建：`%+v` 仍会打印堆栈，Sentry 仍能取到堆栈，`errors.Is` / `errors.As` / `errors.Unwrap` 可以照常使用。但 `pkg/errors` 的 `errors.Cause(err)` 无法再解开 bean 返回的错误，请改用 `errors.Is` / `errors.As`。
+
+`helpers/json` 改为直接使用标准库 `encoding/json`（不再依赖 `github.com/json-iterator/go`），并已标记为 Deprecated，建议直接使用 `encoding/json`。
+
 ## 5. 配置变更（env.json）
 
 ### 5.1 `accessLog.bodyDumpMaskParam` 改名为 `accessLog.maskFields`
@@ -548,11 +580,14 @@ v2 用一个全局中间件在每个请求上遍历全部路由、自行匹配�
 | 集群模式 `Keys` | 只在一个随机节点上执行 | 在所有 master 上执行 |
 | 集群模式多 key 的 `DelKey` | 多个 key 不在同一个 slot 时报 CROSSSLOT | 用 pipeline 逐个删除 |
 | 集群模式 `MSet` / `MSetWithTTL` | key 不是字符串时 panic | 返回 `ErrRedisInvalidParameter` |
+| `store/redis` 的 `HGets`（缓存设置了前缀时） | 返回的 map 以加了前缀的 Redis key 为键（传入 `h1` 得到 `app_h1`），`result["h1"]` 总是空 | 以调用方传入的 key 为键 |
+| `store/redis` 租户不存在时的错误 | 普通 error | 包装了 `redis.ErrTenantNotFound`，可以用 `errors.Is` 判断（错误信息不变） |
 
 **需要做什么**：
 
 - 如果项目为了绕开 v2 的问题，向 `MSetJSON` 传入了预先序列化好的 JSON 字符串（或 `[]byte`），v3 会再编码一次（字符串变成带引号的 JSON 字符串，`[]byte` 变成 base64），之后 `GetJSON` / `MGetJSON` 读出的数据就不对了，需要改为传入原始对象（struct、map 等）；缓存中已有的数据不受影响。
 - 集群模式下用 `MGet` 的结果是否为 `nil` 判断"未命中"的代码，需要改为逐个判断元素。
+- 使用 `store/redis` 的 `HGets` 并按带前缀的 key 取值的地方，改为按传入的 key 取值。
 
 #### 6.5.2 Redis 读副本
 
@@ -590,7 +625,11 @@ v2 用一个全局中间件在每个请求上遍历全部路由、自行匹配�
 - **在协程池中执行**：这两个函数未指定池名时在默认池中执行（v2 直接启动 goroutine），因此优雅关停时会等待它们（最长 `asyncPoolReleaseTimeout`）；关停开始后提交的任务会被拒绝并记录错误日志。
 - **错误日志**：`ExecuteWithTimeout` 中任务返回的 error 除上报 Sentry 外也会记录日志（`Async task failed.`）。
 - **协程池的释放**：释放协程池时不再阻塞池中任务查询协程池；默认池在服务关闭后被释放，同一进程中再次创建 bean 实例时会自动恢复。
-- **需要做什么**：有长时间运行的异步任务的服务，确认优雅关停的时间（`asyncPoolReleaseTimeout`）足够；留意新增的 `Async task failed.` 错误日志。
+- **`async.Execute` 也在池中执行**：未指定池名时在默认池中执行（v2 直接启动 goroutine），优雅关停时会等待它。
+- **已废弃**：`async.ExecuteWithTimeout` 和 `async.CaptureException` 标记为 Deprecated，请改用 `async.ExecuteContext(ctx, fn, async.WithTimeout(d))` 和 `trace.SentryCaptureException`（仍可使用）。
+- **panic 日志**：异步任务 panic 时，日志中包含堆栈（v2 只记录 panic 的值，未开启 Sentry 时堆栈丢失）。
+- **`sync` 包**：`sync.NewPool` / `NewResultPool` 的任务使用克隆的 Sentry hub（带请求信息），v2 中实际用的是调用方的 hub；span 的描述改为调用方的函数名。
+- **需要做什么**：有长时间运行的异步任务的服务，确认优雅关停的时间（`asyncPoolReleaseTimeout`）足够；留意新增的 `Async task failed.` 错误日志；可选：把 `ExecuteWithTimeout` 替换为 `ExecuteContext`。
 
 ### 6.7 出站请求
 
@@ -614,6 +653,24 @@ v2 用一个全局中间件在每个请求上遍历全部路由、自行匹配�
 - `helpers.JitterBackoff` 在 `min` 小于 2ns 时不再 panic。
 - `helpers.StructStripTags` 不再丢失大整数（超过 2^53）的精度。
 
+### 6.10 已废弃的工具函数
+
+以下函数标记为 Deprecated，仍可使用，可按提示替换为标准库：
+
+| 函数 | 替代 |
+| --- | --- |
+| `helpers.Max` | 内置 `max` |
+| `helpers.FloatInRange` | `min(max(i, lo), hi)` |
+| `helpers.Int` / `helpers.Float` | `cmp.Ordered` |
+| `helpers.HasStringInSlice` / `HasTargetInSlice` | `slices.Contains` / `ContainsFunc` |
+| `helpers.FindStringInSlice` | `slices.Index` |
+| `helpers.DeleteStringFromSlice` | `slices.Delete` |
+| `str.Contains` / `str.IsEqualsAny` | `slices.Contains` |
+| `str.StringToPointer` | `new(s)`（Go 1.26） |
+| `helpers/json` 包 | `encoding/json` |
+
+`helpers.Join` 不废弃（它能连接元素为自定义 string 类型的切片，`strings.Join` 做不到）。
+
 ## 7. bean CLI 与项目模板
 
 | 命令 | v2 的问题 | v3 |
@@ -625,6 +682,9 @@ v2 用一个全局中间件在每个请求上遍历全部路由、自行匹配�
 | `bean gen spec` | 模块路径带域名（如 `example.com/demo`）时输出空的 `{}`；应用向 stdout 输出日志时解析失败 | 正确输出 |
 | `bean test gen` | spec 中有 PUT / PATCH 路由时整体失败 | 支持 PUT / PATCH，其它方法使用 resty 的 `Execute` |
 | `bean test -o json\|html` | 模块路径不含 `/` 时测试失败也返回 0；含 `/` 时报告文件写不出来 | 测试失败时退出码为 1；报告文件名中的 `/` 替换为 `_`（例如 `test_report_example.com_demo_<时间>.json`） |
+| 所有命令 | 出错时打印错误后直接退出进程，部分错误的退出码为 0 | 出错时返回错误，以退出码 1 结束，不再打印整页用法说明 |
+| `bean init` / `bean create *` | 生成的 Go 文件没有经过 gofmt；在已有项目中执行 `bean init` 会先覆盖 Makefile、.gitignore 再失败 | 生成的 Go 文件都经过 gofmt；在已有 `env.json` 的目录中执行 `bean init` 会直接报错 |
+| `bean create command` | 变量名直接用命令名，`type`、`fmt` 等名字生成的代码无法编译；名字为空时 panic | 变量名改为 `<name>Cmd`；Go 关键字和 `root` 不能作为命令名；名字为空时报错 |
 
 **需要做什么**：
 
@@ -644,6 +704,8 @@ v2 用一个全局中间件在每个请求上遍历全部路由、自行匹配�
 | `berror.IsRouterError` | 判断错误是否由路由产生（404 / 405）。 |
 | `berror.APIError.StatusCode` | `APIError` 实现了 `echo.HTTPStatusCoder`。 |
 | `aes.ErrInvalidMAC` | 密文的 MAC 不匹配时返回。 |
+| `stacktrace.WithStack` | 给错误附加调用方的堆栈（替代 `pkg/errors.WithStack`），见 [4.14](#414-不再依赖-githubcompkgerrors)。 |
+| `redis.ErrTenantNotFound`（`store/redis`） | 租户没有 Redis 连接时返回的错误。 |
 | `bean.ErrConfigNotLoaded` | `config.Bean` 未加载时 `New()` / `NewEcho()` 返回。 |
 | `config.ErrorPage` / `ErrorPage.JSONBody` | 错误页面配置的类型。 |
 | `config.CheckRemovedKeys` | 检查 `env.json` 中是否还有已删除的配置项（`LoadConfig` 和 `New()` 已自动调用）。 |
@@ -674,7 +736,13 @@ v2 用一个全局中间件在每个请求上遍历全部路由、自行匹配�
 
 **新增**：见[第 8 节](#8-新增功能)。
 
-**已废弃（仍可使用）**：`log.Logger()` 上的 `Print*`、`Debugf/Debugj`、`Infof/Infoj`、`Warnf/Warnj`、`Errorf/Errorj`、`Fatal*`、`Panic*`，计划在 v4 删除。
+**依赖变化**：go-redis v8 → `github.com/redis/go-redis/v9`，mongo-driver v1 → v2（见 [4.13](#413-redis--mongodb-驱动升级)）；不再依赖 `github.com/pkg/errors`、`github.com/json-iterator/go`（见 [4.14](#414-不再依赖-githubcompkgerrors)）。
+
+**已废弃（仍可使用）**：
+
+- `log.Logger()` 上的 `Print*`、`Debugf/Debugj`、`Infof/Infoj`、`Warnf/Warnj`、`Errorf/Errorj`、`Fatal*`、`Panic*`，计划在 v4 删除；
+- `async.ExecuteWithTimeout`、`async.CaptureException`，见 [6.6](#66-异步任务)；
+- 可由标准库替代的工具函数，见 [6.10](#610-已废弃的工具函数)。
 
 ## 10. 升级检查清单
 
@@ -692,6 +760,8 @@ v2 用一个全局中间件在每个请求上遍历全部路由、自行匹配�
 - [ ] `bean.New()` / `bean.NewEcho()` 处理返回的 error
 - [ ] 测试中的 `log.Init(echo.New().Logger)`、`echo.NewResponse(w, e)` 等改为 v3 写法
 - [ ] 用 `errors.As` 判断 `*middleware.PanicStackError` 的地方改为 `*berror.PanicError`
+- [ ] 使用 Redis 类型的代码改为 `github.com/redis/go-redis/v9`；使用 Mongo 的代码按 mongo-driver v2 迁移（见 4.13）
+- [ ] 使用 `pkg/errors` 的 `errors.Cause` 解开 bean 返回的错误的地方，改用 `errors.Is` / `errors.As`（见 4.14）
 - [ ] `go build ./... && go test ./...` 通过
 
 **配置**
@@ -706,6 +776,7 @@ v2 用一个全局中间件在每个请求上遍历全部路由、自行匹配�
 - [ ] 调用 `helpers.DecodeJWT` 并传入了 `opts` 的地方：确认 token 都带 `exp`（见 6.4.4）
 - [ ] 搜索 `MSetJSON(` 的调用：确认传入的是原始对象，而不是预先序列化好的 JSON 字符串或 `[]byte`（见 6.5.1）
 - [ ] 集群模式下用 `MGet` 的结果是否为 `nil` 判断未命中的代码，改为逐个判断（见 6.5.1）
+- [ ] 使用 `store/redis` 的 `HGets` 并按带前缀的 key 取值的地方，改为按传入的 key 取值（见 6.5.1）
 - [ ] 使用 `transport/http` 日志 Transport 并开启 `DumpBody` 的地方：确认响应体都被读完或关闭，否则不会输出 `OUTBOUND_API` 日志（见 6.7）
 - [ ] 依赖"上一个请求的布局会沿用"的页面，显式传入 `"template"`（见 6.4.1）
 

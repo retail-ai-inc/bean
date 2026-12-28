@@ -25,15 +25,16 @@ With this major version, bean also unifies logging, reworks 404 / 405 handling, 
 
 | Category | Main changes | What downstream projects need to do | Details |
 | --- | --- | --- | --- |
-| Dependencies and module path | `bean/v3`, `echo/v5`, `echo-contrib/v5`, sentry-go/echo v0.50+; Go 1.27+ | Update `go.mod` and run the bulk replacement | [2](#2-requirements), [3](#3-upgrade-steps) |
-| Compile-time incompatibilities | `*echo.Context`, `HTTPError`, `bean.New()` returns an error, logging API, Binder / Renderer signatures, routing API, etc. | **Code changes required** | [4](#4-required-code-changes) |
+| Dependencies and module path | `bean/v3`, `echo/v5`, `echo-contrib/v5`, sentry-go/echo v0.50+, go-redis v9, mongo-driver v2; Go 1.27+ | Update `go.mod` and run the bulk replacement | [2](#2-requirements), [3](#3-upgrade-steps) |
+| Compile-time incompatibilities | `*echo.Context`, `HTTPError`, `bean.New()` returns an error, logging API, Binder / Renderer signatures, routing API, Redis / MongoDB driver types, etc. | **Code changes required** (code using Mongo must be migrated to mongo-driver v2) | [4](#4-required-code-changes) |
 | Configuration | `accessLog.bodyDumpMaskParam` renamed; `http` settings can be omitted but the `keepAlive` default changed; new `debugLogLevel` | **`env.json` changes required** (rename); check the defaults | [5](#5-configuration-changes-envjson) |
 | Log format | The application log, Echo log and access log are unified into a single JSON format, and field names changed | Adjust parsing rules and alerts on your log platform | [6.2](#62-logging) |
 | HTTP responses | 404 / 405 are now determined by the router and include `errorMsg`; JSON request body errors changed from 500 to 400 | Check clients that depend on the response format | [6.1](#61-http-responses-and-error-handling) |
 | Security fixes | Template rendering leaking data across requests, AES not verifying the MAC, TLS hot reload not verifying the hostname, JWT default validation being disabled, credentials logged in plain text | Check certificates and JWT usage | [6.4](#64-security-fixes) |
 | Databases and caches | Several Redis method fixes, read replica fallback, connections released when initialization fails, tenant config validation, Mongo timeouts | Check `MSetJSON` usage and cluster `MGet` return values | [6.5](#65-databases-and-caches) |
-| Async tasks and outbound requests | Async tasks keep the request context and run in a pool; outbound logging no longer blocks streaming responses or leaks connections | Make sure outbound response bodies are closed | [6.6](#66-async-tasks), [6.7](#67-outbound-requests) |
-| bean CLI | Several fixes to `gen spec`, `test`, `create *` | Exit code and report file name of `bean test` in CI | [7](#7-bean-cli-and-project-templates) |
+| Async tasks and outbound requests | Async tasks keep the request context and all run in a pool; outbound logging no longer blocks streaming responses or leaks connections | Make sure outbound response bodies are closed; replace the deprecated `ExecuteWithTimeout` | [6.6](#66-async-tasks), [6.7](#67-outbound-requests) |
+| bean CLI | Several fixes to `gen spec`, `test`, `create *`; every command exits with code 1 on error; generated code is gofmt'ed | Exit code and report file name of `bean test` in CI | [7](#7-bean-cli-and-project-templates) |
+| Deprecated utility functions | `helpers` / `str` functions replaceable by the standard library are marked Deprecated | Optional: replace them as indicated | [6.10](#610-deprecated-utility-functions) |
 | New features | `helpers.ProcessCSV`, `log.WithLevel`, etc. | Optional | [8](#8-new-features) |
 
 ## 2. Requirements
@@ -47,6 +48,9 @@ With this major version, bean also unifies logging, reworks 404 / 405 handling, 
 | sentry-go/echo | ≤ v0.44.x | **v0.50.0+** (based on Echo v5) |
 | go-redis | `github.com/go-redis/redis/v8` | `github.com/redis/go-redis/v9` **v9.24.0** (requires Go 1.26; bean still requires 1.27) |
 | gommon | `github.com/labstack/gommon` (logging) | No longer a dependency |
+| Redis driver | `github.com/go-redis/redis/v8` | `github.com/redis/go-redis/v9`, see [4.13](#413-redis--mongodb-driver-upgrades) |
+| MongoDB driver | `go.mongodb.org/mongo-driver` (v1) | `go.mongodb.org/mongo-driver/v2`, see [4.13](#413-redis--mongodb-driver-upgrades) |
+| `github.com/pkg/errors`, `github.com/json-iterator/go` | Dependencies | No longer dependencies, see [4.14](#414-no-longer-depends-on-githubcompkgerrors) |
 
 ## 3. Upgrade steps
 
@@ -78,7 +82,7 @@ go install github.com/retail-ai-inc/bean/v3/cmd/bean@latest
 Run the following replacement in the project root (`perl` works on both macOS and Linux):
 
 ```bash
-find . -type f -name '*.go' -not -path './vendor/*' -print0 | xargs -0 perl -pi -e 's#retail-ai-inc/bean/v2\b#retail-ai-inc/bean/v3#g; s#labstack/echo/v4#labstack/echo/v5#g; s#github\.com/go-redis/redis/v8\b#github.com/redis/go-redis/v9#g; s#labstack/echo-contrib/#labstack/echo-contrib/v5/#g; s/(?<![\*\w.])echo\.Context\b/*echo.Context/g; s#\becho\.Map\b#map[string]any#g'
+find . -type f -name '*.go' -not -path './vendor/*' -print0 | xargs -0 perl -pi -e 's#retail-ai-inc/bean/v2\b#retail-ai-inc/bean/v3#g; s#labstack/echo/v4#labstack/echo/v5#g; s#github\.com/go-redis/redis/v8\b#github.com/redis/go-redis/v9#g; s#labstack/echo-contrib/#labstack/echo-contrib/v5/#g; s/(?<![\*\w.])echo\.Context\b/*echo.Context/g; s#\becho\.Map\b#map[string]any#g; s#go.mongodb.org/mongo-driver/(?!v2/)#go.mongodb.org/mongo-driver/v2/#g'
 ```
 
 It performs the following:
@@ -91,6 +95,8 @@ It performs the following:
 | `github.com/go-redis/redis/v8` | `github.com/redis/go-redis/v9` |
 | `func(c echo.Context) error` | `func(c *echo.Context) error` |
 | `echo.Map{...}` | `map[string]any{...}` |
+| `github.com/go-redis/redis/v8` | `github.com/redis/go-redis/v9` (see 4.13) |
+| `go.mongodb.org/mongo-driver/...` | `go.mongodb.org/mongo-driver/v2/...` (manual changes are also needed, see 4.13) |
 
 **Step 3: Fix compile errors**
 
@@ -358,6 +364,32 @@ In projects generated by the v2 `bean init`, the following files need to be chan
 
 You can also generate a new project with the v3 `bean init` to use as a reference.
 
+### 4.13 Redis / MongoDB driver upgrades
+
+Drivers used by bean v3:
+
+| Driver | v2 | v3 |
+| --- | --- | --- |
+| Redis | `github.com/go-redis/redis/v8` (no longer maintained) | `github.com/redis/go-redis/v9` |
+| MongoDB | `go.mongodb.org/mongo-driver` (v1) | `go.mongodb.org/mongo-driver/v2` |
+
+`MasterRedisDB` / `TenantRedisDBs` (`redis.UniversalClient`) in `DBDeps`, the `redis.Pipeliner` / `*redis.Script` returned by `store/redis`, and `MasterMongoDB` / `TenantMongoDBs` (`*mongo.Client`) are all types from the new drivers; project code that uses these types directly needs to be migrated:
+
+- **go-redis v9**: in most cases you only need to replace the import path (already covered by the command in section 3); the signatures of commonly used methods are unchanged. go-redis v9 automatically retries dialing when it opens a connection.
+- **mongo-driver v2**: besides the import path, manual changes are needed. Common ones:
+  - The `bson/primitive` package is merged into `bson`: `primitive.ObjectID` → `bson.ObjectID`, `primitive.M` / `primitive.D` → `bson.M` / `bson.D`;
+  - `mongo.Connect(ctx, opts)` → `mongo.Connect(opts)`;
+  - Option constructors return builders: variables or parameters declared with types such as `*options.FindOptions` become `*options.FindOptionsBuilder` and so on;
+  - `SingleResult.DecodeBytes()` → `Raw()`, and `Collection.Distinct` returns `*mongo.DistinctResult`.
+
+  For the full list of changes, see the official migration guide: <https://github.com/mongodb/mongo-go-driver/blob/v2.0.0/docs/migration-2.0.md>.
+
+### 4.14 No longer depends on `github.com/pkg/errors`
+
+bean no longer uses `github.com/pkg/errors` (archived) internally; errors carrying a stack trace are now created by the new `stacktrace.WithStack`: `%+v` still prints the stack, Sentry still gets the stack, and `errors.Is` / `errors.As` / `errors.Unwrap` work as usual. However, `errors.Cause(err)` from `pkg/errors` can no longer unwrap errors returned by bean; use `errors.Is` / `errors.As` instead.
+
+`helpers/json` now uses the standard library `encoding/json` directly (no longer depending on `github.com/json-iterator/go`) and is marked Deprecated; use `encoding/json` directly.
+
 ## 5. Configuration changes (env.json)
 
 ### 5.1 `accessLog.bodyDumpMaskParam` renamed to `accessLog.maskFields`
@@ -548,11 +580,14 @@ The following problems already existed in v2 and are fixed in v3.
 | Cluster mode `Keys` | Ran on only one random node | Runs on all masters |
 | Cluster mode multi-key `DelKey` | CROSSSLOT error when the keys were not in the same slot | Deletes the keys one by one with a pipeline |
 | Cluster mode `MSet` / `MSetWithTTL` | Panicked when a key was not a string | Returns `ErrRedisInvalidParameter` |
+| `HGets` of `store/redis` (when the cache has a prefix) | The returned map was keyed by the prefixed Redis key (passing `h1` gave `app_h1`), so `result["h1"]` was always empty | Keyed by the keys passed by the caller |
+| `store/redis` error for an unknown tenant | Plain error | Wraps `redis.ErrTenantNotFound`, which can be checked with `errors.Is` (the message is unchanged) |
 
 **What to do**:
 
 - If, to work around the v2 problem, the project passed pre-serialized JSON strings (or `[]byte`) to `MSetJSON`, v3 encodes them again (a string becomes a quoted JSON string, `[]byte` becomes base64), and the data later read by `GetJSON` / `MGetJSON` will be wrong; change it to pass the original objects (struct, map, etc.). Data already in the cache is not affected.
 - In cluster mode, code that checks whether the result of `MGet` is `nil` to detect a "miss" must be changed to check each element individually.
+- Code that uses `HGets` of `store/redis` and looks values up by the prefixed key must look them up by the keys it passed.
 
 #### 6.5.2 Redis read replicas
 
@@ -590,7 +625,11 @@ When `ssl.hotReload` is enabled, all connections using the same certificate file
 - **Run in a goroutine pool**: when no pool name is given, these two functions run in the default pool (v2 started a goroutine directly), so graceful shutdown waits for them (up to `asyncPoolReleaseTimeout`); tasks submitted after shutdown has started are rejected and an error is logged.
 - **Error log**: an error returned by a task in `ExecuteWithTimeout` is logged (`Async task failed.`) in addition to being reported to Sentry.
 - **Releasing goroutine pools**: releasing a pool no longer blocks tasks in that pool from looking up pools; the default pool is released after the server shuts down, and is restored automatically when a bean instance is created again in the same process.
-- **What to do**: for services with long-running async tasks, make sure the graceful shutdown time (`asyncPoolReleaseTimeout`) is long enough; watch for the new `Async task failed.` error log.
+- **`async.Execute` also runs in a pool**: without a pool name it runs in the default pool (v2 started a bare goroutine), and graceful shutdown waits for it.
+- **Deprecated**: `async.ExecuteWithTimeout` and `async.CaptureException` are marked Deprecated; use `async.ExecuteContext(ctx, fn, async.WithTimeout(d))` and `trace.SentryCaptureException` instead (they still work).
+- **Panic logs**: when an async task panics, the log includes the stack (v2 only logged the panic value, so the stack was lost when Sentry was off).
+- **`sync` package**: the tasks of `sync.NewPool` / `NewResultPool` use a cloned Sentry hub (with the request), while in v2 they actually used the caller's hub; the span description is now the caller's function name.
+- **What to do**: for services with long-running async tasks, make sure the graceful shutdown time (`asyncPoolReleaseTimeout`) is long enough; watch for the new `Async task failed.` error log; optionally replace `ExecuteWithTimeout` with `ExecuteContext`.
 
 ### 6.7 Outbound requests
 
@@ -614,6 +653,24 @@ When `ssl.hotReload` is enabled, all connections using the same certificate file
 - `helpers.JitterBackoff` no longer panics when `min` is less than 2ns.
 - `helpers.StructStripTags` no longer loses precision for large integers (above 2^53).
 
+### 6.10 Deprecated utility functions
+
+The following functions are marked Deprecated; they still work and can be replaced with the standard library as indicated:
+
+| Function | Replacement |
+| --- | --- |
+| `helpers.Max` | The built-in `max` |
+| `helpers.FloatInRange` | `min(max(i, lo), hi)` |
+| `helpers.Int` / `helpers.Float` | `cmp.Ordered` |
+| `helpers.HasStringInSlice` / `HasTargetInSlice` | `slices.Contains` / `ContainsFunc` |
+| `helpers.FindStringInSlice` | `slices.Index` |
+| `helpers.DeleteStringFromSlice` | `slices.Delete` |
+| `str.Contains` / `str.IsEqualsAny` | `slices.Contains` |
+| `str.StringToPointer` | `new(s)` (Go 1.26) |
+| The `helpers/json` package | `encoding/json` |
+
+`helpers.Join` is not deprecated (it joins slices whose elements are named string types, which `strings.Join` cannot do).
+
 ## 7. bean CLI and project templates
 
 | Command | Problem in v2 | v3 |
@@ -625,6 +682,9 @@ When `ssl.hotReload` is enabled, all connections using the same certificate file
 | `bean gen spec` | Output an empty `{}` when the module path contained a domain (e.g. `example.com/demo`); parsing failed when the application wrote logs to stdout | Correct output |
 | `bean test gen` | Failed entirely when the spec contained PUT / PATCH routes | Supports PUT / PATCH; other methods use resty's `Execute` |
 | `bean test -o json\|html` | Returned 0 even when tests failed if the module path contained no `/`; the report file could not be written if it contained `/` | Exit code is 1 when tests fail; `/` in the report file name is replaced with `_` (e.g. `test_report_example.com_demo_<time>.json`) |
+| All commands | On error, printed the error and exited the process directly; some errors exited with code 0 | Return the error and exit with code 1, without printing the full usage |
+| `bean init` / `bean create *` | Generated Go files were not gofmt'ed; running `bean init` in an existing project overwrote Makefile and .gitignore before failing | Generated Go files are gofmt'ed; `bean init` fails right away in a directory that already has `env.json` |
+| `bean create command` | The variable was named after the command, so names such as `type` or `fmt` generated code that did not compile; an empty name panicked | The variable is `<name>Cmd`; Go keywords and `root` cannot be used as command names; an empty name is an error |
 
 **What to do**:
 
@@ -644,6 +704,8 @@ When `ssl.hotReload` is enabled, all connections using the same certificate file
 | `berror.IsRouterError` | Reports whether an error was produced by the router (404 / 405). |
 | `berror.APIError.StatusCode` | `APIError` implements `echo.HTTPStatusCoder`. |
 | `aes.ErrInvalidMAC` | Returned when the MAC of the ciphertext does not match. |
+| `stacktrace.WithStack` | Attaches the caller's stack to an error (replaces `pkg/errors.WithStack`), see [4.14](#414-no-longer-depends-on-githubcompkgerrors). |
+| `redis.ErrTenantNotFound` (`store/redis`) | Returned when the tenant has no Redis connection. |
 | `bean.ErrConfigNotLoaded` | Returned by `New()` / `NewEcho()` when `config.Bean` has not been loaded. |
 | `config.ErrorPage` / `ErrorPage.JSONBody` | Type for the error page configuration. |
 | `config.CheckRemovedKeys` | Checks whether `env.json` still contains removed settings (called automatically by `LoadConfig` and `New()`). |
@@ -674,7 +736,13 @@ When `ssl.hotReload` is enabled, all connections using the same certificate file
 
 **Added**: see [section 8](#8-new-features).
 
-**Deprecated (still usable)**: `Print*`, `Debugf/Debugj`, `Infof/Infoj`, `Warnf/Warnj`, `Errorf/Errorj`, `Fatal*` and `Panic*` on `log.Logger()`, scheduled for removal in v4.
+**Dependency changes**: go-redis v8 → `github.com/redis/go-redis/v9`, mongo-driver v1 → v2 (see [4.13](#413-redis--mongodb-driver-upgrades)); no longer depends on `github.com/pkg/errors` or `github.com/json-iterator/go` (see [4.14](#414-no-longer-depends-on-githubcompkgerrors)).
+
+**Deprecated (still usable)**:
+
+- `Print*`, `Debugf/Debugj`, `Infof/Infoj`, `Warnf/Warnj`, `Errorf/Errorj`, `Fatal*` and `Panic*` on `log.Logger()`, scheduled for removal in v4;
+- `async.ExecuteWithTimeout`, `async.CaptureException`, see [6.6](#66-async-tasks);
+- utility functions replaceable by the standard library, see [6.10](#610-deprecated-utility-functions).
 
 ## 10. Upgrade checklist
 
@@ -692,6 +760,8 @@ When `ssl.hotReload` is enabled, all connections using the same certificate file
 - [ ] Handle the error returned by `bean.New()` / `bean.NewEcho()`
 - [ ] Change `log.Init(echo.New().Logger)`, `echo.NewResponse(w, e)` etc. in tests to the v3 style
 - [ ] Change `errors.As` checks for `*middleware.PanicStackError` to `*berror.PanicError`
+- [ ] Change code using Redis types to `github.com/redis/go-redis/v9`; migrate code using Mongo to mongo-driver v2 (see 4.13)
+- [ ] Where `errors.Cause` from `pkg/errors` unwraps errors returned by bean, use `errors.Is` / `errors.As` instead (see 4.14)
 - [ ] `go build ./... && go test ./...` passes
 
 **Configuration**
@@ -706,6 +776,7 @@ When `ssl.hotReload` is enabled, all connections using the same certificate file
 - [ ] Where `helpers.DecodeJWT` is called with `opts`: make sure all tokens carry `exp` (see 6.4.4)
 - [ ] Search for calls to `MSetJSON(`: make sure the original objects are passed, not pre-serialized JSON strings or `[]byte` (see 6.5.1)
 - [ ] In cluster mode, code that checks whether the result of `MGet` is `nil` to detect a miss: change it to check each element (see 6.5.1)
+- [ ] Code that uses `HGets` of `store/redis` and looks values up by the prefixed key: look them up by the keys passed (see 6.5.1)
 - [ ] Wherever the `transport/http` logging Transport is used with `DumpBody` enabled: make sure response bodies are always read to the end or closed, otherwise no `OUTBOUND_API` log is written (see 6.7)
 - [ ] Pages that rely on "the previous request's layout carries over": pass `"template"` explicitly (see 6.4.1)
 
