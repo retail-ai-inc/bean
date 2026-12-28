@@ -27,8 +27,8 @@ import (
 	"net/http"
 	"strconv"
 
-	"github.com/labstack/echo/v4"
-	echoMiddleware "github.com/labstack/echo/v4/middleware"
+	"github.com/labstack/echo/v5"
+	echoMiddleware "github.com/labstack/echo/v5/middleware"
 	"github.com/retail-ai-inc/limiter/client"
 	"github.com/retail-ai-inc/limiter/protocol"
 )
@@ -57,7 +57,7 @@ type RateLimiterConfig struct {
 	Skipper echoMiddleware.Skipper
 	// KeyExtractor returns the authenticated canonical quota identity. Required
 	// even when the limiter is disabled.
-	KeyExtractor func(echo.Context) (string, error)
+	KeyExtractor func(*echo.Context) (string, error)
 }
 
 // NewRateLimiter validates enabled configuration and creates one shared SDK.
@@ -80,7 +80,7 @@ func NewRateLimiter(config client.Config) (*RateLimiter, error) {
 // Bind attaches this initialized limiter to requests. Install globally before
 // rate-limit adapters. Bean does this during New, including when checks are off.
 func (r *RateLimiter) Bind(next echo.HandlerFunc) echo.HandlerFunc {
-	return func(c echo.Context) error {
+	return func(c *echo.Context) error {
 		c.Set(rateLimiterContextKey, r)
 		return next(c)
 	}
@@ -98,7 +98,7 @@ func (r *RateLimiter) Close() error {
 
 // RateLimitDecision returns the original check result, including denials. The
 // presence flag is false for disabled/skipped checks or errors without a decision.
-func RateLimitDecision(c echo.Context) (client.Decision, bool) {
+func RateLimitDecision(c *echo.Context) (client.Decision, bool) {
 	d, ok := c.Get(rateLimitDecisionContextKey).(client.Decision)
 	return d, ok
 }
@@ -116,14 +116,14 @@ func RateLimiterWithConfig(config RateLimiterConfig) (echo.MiddlewareFunc, error
 	}
 
 	return func(next echo.HandlerFunc) echo.HandlerFunc {
-		return func(c echo.Context) error {
+		return func(c *echo.Context) error {
 			if config.Skipper(c) {
 				return next(c)
 			}
 
 			r, ok := c.Get(rateLimiterContextKey).(*RateLimiter)
 			if !ok || r == nil {
-				return echo.NewHTTPError(http.StatusServiceUnavailable, "rate limit service unavailable").SetInternal(errors.New("rate limiter is not bound to this request"))
+				return echo.NewHTTPError(http.StatusServiceUnavailable, "rate limit service unavailable").Wrap(errors.New("rate limiter is not bound to this request"))
 			}
 
 			if r.client == nil {
@@ -141,7 +141,7 @@ func RateLimiterWithConfig(config RateLimiterConfig) (echo.MiddlewareFunc, error
 
 			d, err := r.client.Allow(c.Request().Context(), id)
 			if err != nil {
-				return echo.NewHTTPError(http.StatusServiceUnavailable, "rate limit service unavailable").SetInternal(err)
+				return echo.NewHTTPError(http.StatusServiceUnavailable, "rate limit service unavailable").Wrap(err)
 			}
 
 			c.Set(rateLimitDecisionContextKey, d)

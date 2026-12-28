@@ -1,5 +1,6 @@
 GOPATH=$(shell go env GOPATH)
-GOLANGCI_LINT_VERSION=latest
+GOLANGCI_LINT_VERSION=v2.15.0
+GOLANGCI_LINT=$(GOPATH)/bin/golangci-lint
 
 all: lint test build
 
@@ -17,16 +18,15 @@ build-race: ## build with race detactor
 build-slim: ## build without symbol and DWARF table, smaller binary but no debugging and profiling ability
 	go build -ldflags="-s -w"
 
-lint: ## run all the lint tools, install golangci-lint if not exist
-ifeq (,$(wildcard $(GOPATH)/bin/golangci-lint))
-	go install github.com/golangci/golangci-lint/cmd/golangci-lint@$(GOLANGCI_LINT_VERSION) > /dev/null
-	GOGC=1 $(GOPATH)/bin/golangci-lint --timeout 30m --verbose run || exit 0
-else
-	GOGC=1 $(GOPATH)/bin/golangci-lint --timeout 30m --verbose run || exit 0
-endif
+lint: ## install the pinned linter with the current Go toolchain and run it
+	@case "$$($(GOLANGCI_LINT) version 2>/dev/null)" in \
+		*"version $(patsubst v%,%,$(GOLANGCI_LINT_VERSION)) built with $(shell go env GOVERSION) "*) ;; \
+		*) GOTOOLCHAIN=$(shell go env GOVERSION) go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@$(GOLANGCI_LINT_VERSION) ;; \
+	esac
+	$(GOLANGCI_LINT) run --timeout=30m --verbose
 
-lint-upgrade: ## upgrade lint version
-	go install github.com/golangci/golangci-lint/cmd/golangci-lint@$(GOLANGCI_LINT_VERSION)
+lint-upgrade: ## reinstall the pinned linter with the current Go toolchain
+	GOTOOLCHAIN=$(shell go env GOVERSION) go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@$(GOLANGCI_LINT_VERSION)
 
 test: ## run tests with race detactor
 	go test -race -gcflags "all=-N -l" -shuffle=on ./...

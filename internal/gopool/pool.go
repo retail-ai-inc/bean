@@ -36,9 +36,11 @@ import (
 )
 
 var (
-	poolsMu     sync.RWMutex
-	pools       = make(map[string]*ants.Pool)
-	defaultPool = initDefaultPool()
+	poolsMu         sync.RWMutex
+	pools           = make(map[string]*ants.Pool)
+	defaultPool     = initDefaultPool()
+	defaultPoolMu   sync.Mutex
+	defaultPoolRefs int
 )
 
 // NewPool creates a goroutine pool with the specified size and blocking tasks limit.
@@ -108,7 +110,11 @@ func UnregisterAllPools() {
 var ErrReleaseTimeout = errors.New("gopool: release timeout")
 
 // ReleaseAllPools provides a func to removes all pools in blocking way with a timeout.
-// It releases the default pool as well.
+// It releases the default pool as well (see `RebootDefaultPool`).
+//
+// The pools are unregistered first, then released without holding the registry lock: a running task can still
+// call `GetPool` (e.g. to submit a sub task, which then fails because the pool is closing) instead of blocking
+// until the timeout. The pools are unregistered even if the release fails.
 func ReleaseAllPools(timeout time.Duration) func() error {
 	return func() error {
 		if timeout <= 0 {
@@ -120,26 +126,81 @@ func ReleaseAllPools(timeout time.Duration) func() error {
 		defer cancel()
 
 		poolsMu.Lock()
-		defer poolsMu.Unlock()
+		toRelease := pools
+		pools = make(map[string]*ants.Pool) // reset pools
+		poolsMu.Unlock()
+
 		// Basically ReleaseTimeout() is in blocking way,
 		// which means it will wait for the tasks to be finished within the timeout.
-		p := pool.New().WithContext(ctx).WithMaxGoroutines(len(pools) + 1)
-		for name, pool := range pools {
+		p := pool.New().WithContext(ctx).WithMaxGoroutines(len(toRelease) + 1)
+		for name, pool := range toRelease {
 			p.Go(releaser(name, pool, timeout))
 		}
 		if defaultPool != nil {
 			p.Go(releaser("default", defaultPool, timeout))
 		}
-
-		err := p.Wait()
-		if err != nil {
-			return err
-		}
-		pools = make(map[string]*ants.Pool) // reset pools
 		// Do not reset the default pool
 
-		return nil
+		return p.Wait()
 	}
+}
+
+// ReleasePools unregisters and releases only the pools owned by this initialization.
+// registered is populated during initialization; the returned cleanup runs only once.
+func ReleasePools(registered map[string]*ants.Pool, timeout time.Duration) func() error {
+	return sync.OnceValue(func() error {
+		poolsMu.Lock()
+		for name, p := range registered {
+			if pools[name] == p {
+				delete(pools, name)
+			}
+		}
+		poolsMu.Unlock()
+
+		if timeout <= 0 {
+			for _, p := range registered {
+				p.Release()
+			}
+			return nil
+		}
+		if len(registered) == 0 {
+			return nil
+		}
+		ctx, cancel := context.WithTimeoutCause(context.Background(), timeout, ErrReleaseTimeout)
+		defer cancel()
+		group := pool.New().WithContext(ctx).WithMaxGoroutines(len(registered))
+		for name, p := range registered {
+			group.Go(releaser(name, p, timeout))
+		}
+		return group.Wait()
+	})
+}
+
+// AcquireDefaultPool retains the shared default pool until its last instance closes.
+func AcquireDefaultPool(timeout time.Duration) func() error {
+	defaultPoolMu.Lock()
+	if defaultPool.IsClosed() {
+		defaultPool.Reboot()
+	}
+	defaultPoolRefs++
+	defaultPoolMu.Unlock()
+
+	return sync.OnceValue(func() error {
+		defaultPoolMu.Lock()
+		defer defaultPoolMu.Unlock()
+		defaultPoolRefs--
+		if defaultPoolRefs != 0 {
+			return nil
+		}
+		// Block new acquisitions until release finishes, so they cannot reboot a pool still closing.
+		if timeout <= 0 {
+			defaultPool.Release()
+			return nil
+		}
+		ctx, cancel := context.WithTimeoutCause(context.Background(), timeout, ErrReleaseTimeout)
+		defer cancel()
+		return releaser("default", defaultPool, timeout)(ctx)
+	})
 }
 
 func releaser(name string, pool *ants.Pool, timeout time.Duration) func(context.Context) error {
@@ -201,6 +262,17 @@ func GetPool(poolName string) (*ants.Pool, error) {
 	}
 
 	return pool, nil
+}
+
+// RebootDefaultPool reopens the default pool if it was released (by `ReleaseAllPools` or `UnregisterAllPools`),
+// e.g. when a new bean instance is created in the same process. A released default pool rejects new tasks until
+// then, so that no task starts during a shutdown.
+func RebootDefaultPool() {
+	defaultPoolMu.Lock()
+	defer defaultPoolMu.Unlock()
+	if defaultPool != nil && defaultPool.IsClosed() {
+		defaultPool.Reboot()
+	}
 }
 
 // GetDefaultPool returns the default pool.

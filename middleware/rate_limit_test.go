@@ -36,7 +36,7 @@ import (
 
 	"github.com/retail-ai-inc/limiter/discovery"
 
-	"github.com/labstack/echo/v4"
+	"github.com/labstack/echo/v5"
 	"github.com/retail-ai-inc/limiter/client"
 	"github.com/retail-ai-inc/limiter/protocol"
 )
@@ -59,8 +59,8 @@ func (*fakeAdmitter) Close() error { return nil }
 // Compose the same public binding and route adapter used by Bean, with a fake SDK.
 type testRateLimitConfig struct {
 	Client       rateLimitClient
-	KeyExtractor func(echo.Context) (string, error)
-	Skipper      func(echo.Context) bool
+	KeyExtractor func(*echo.Context) (string, error)
+	Skipper      func(*echo.Context) bool
 }
 
 func testRateLimitWithConfig(cfg testRateLimitConfig) (echo.MiddlewareFunc, error) {
@@ -88,18 +88,18 @@ func TestRateLimitAdapter(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := &fakeAdmitter{decision: client.Decision{Decision: protocol.Decision{Allowed: tc.allowed, RetryAfterMs: tc.retry}, Source: client.Remote}, err: tc.err}
-			m, err := testRateLimitWithConfig(testRateLimitConfig{Client: f, KeyExtractor: func(c echo.Context) (string, error) { return c.Get("tenant").(string), nil }})
+			m, err := testRateLimitWithConfig(testRateLimitConfig{Client: f, KeyExtractor: func(c *echo.Context) (string, error) { return c.Get("tenant").(string), nil }})
 			if err != nil {
 				t.Fatal(err)
 			}
 
 			e := echo.New()
 			e.Use(func(next echo.HandlerFunc) echo.HandlerFunc {
-				return func(c echo.Context) error { c.Set("tenant", "canonical-tenant"); return next(c) }
+				return func(c *echo.Context) error { c.Set("tenant", "canonical-tenant"); return next(c) }
 			})
 
 			e.Use(m)
-			e.GET("/", func(c echo.Context) error { return c.NoContent(204) })
+			e.GET("/", func(c *echo.Context) error { return c.NoContent(204) })
 
 			w := httptest.NewRecorder()
 			e.ServeHTTP(w, httptest.NewRequest("GET", "/", nil))
@@ -117,11 +117,11 @@ func TestRateLimitAdapter(t *testing.T) {
 
 func TestRateLimitSkipsAndIdentityErrors(t *testing.T) {
 	f := &fakeAdmitter{}
-	m, _ := testRateLimitWithConfig(testRateLimitConfig{Client: f, Skipper: func(c echo.Context) bool { return c.Path() == "/healthz" }, KeyExtractor: func(echo.Context) (string, error) { return "", echo.NewHTTPError(401, "unauthenticated") }})
+	m, _ := testRateLimitWithConfig(testRateLimitConfig{Client: f, Skipper: func(c *echo.Context) bool { return c.Path() == "/healthz" }, KeyExtractor: func(*echo.Context) (string, error) { return "", echo.NewHTTPError(401, "unauthenticated") }})
 	e := echo.New()
 	e.Use(m)
-	e.GET("/healthz", func(c echo.Context) error { return c.NoContent(204) })
-	e.GET("/", func(c echo.Context) error { return c.NoContent(204) })
+	e.GET("/healthz", func(c *echo.Context) error { return c.NoContent(204) })
+	e.GET("/", func(c *echo.Context) error { return c.NoContent(204) })
 
 	for path, want := range map[string]int{"/healthz": 204, "/": 401} {
 		w := httptest.NewRecorder()
@@ -141,9 +141,9 @@ func TestRateLimitSkipsAndIdentityErrors(t *testing.T) {
 }
 
 func BenchmarkRateLimitMiddleware(b *testing.B) {
-	m, _ := testRateLimitWithConfig(testRateLimitConfig{Client: &benchmarkAdmitter{}, KeyExtractor: func(echo.Context) (string, error) { return "tenant", nil }})
+	m, _ := testRateLimitWithConfig(testRateLimitConfig{Client: &benchmarkAdmitter{}, KeyExtractor: func(*echo.Context) (string, error) { return "tenant", nil }})
 	e := echo.New()
-	handler := m(func(c echo.Context) error { return c.NoContent(http.StatusNoContent) })
+	handler := m(func(c *echo.Context) error { return c.NoContent(http.StatusNoContent) })
 	req := httptest.NewRequest("GET", "/", nil)
 
 	b.ReportAllocs()
@@ -170,13 +170,13 @@ func TestRateLimitRetryAfterBounds(t *testing.T) {
 		want  string
 	}{{999, "1"}, {1000, "1"}, {1001, "2"}, {math.MaxInt64, "9223372036854776"}} {
 		f := &fakeAdmitter{decision: client.Decision{Decision: protocol.Decision{ClientID: "a", RetryAfterMs: tc.retry}, Source: client.LocalFallback}}
-		m, err := testRateLimitWithConfig(testRateLimitConfig{Client: f, KeyExtractor: func(echo.Context) (string, error) { return "a", nil }})
+		m, err := testRateLimitWithConfig(testRateLimitConfig{Client: f, KeyExtractor: func(*echo.Context) (string, error) { return "a", nil }})
 		if err != nil {
 			t.Fatal(err)
 		}
 		e := echo.New()
 		e.Use(m)
-		e.GET("/", func(c echo.Context) error { t.Error("denial reached handler"); return nil })
+		e.GET("/", func(c *echo.Context) error { t.Error("denial reached handler"); return nil })
 		w := httptest.NewRecorder()
 		e.ServeHTTP(w, httptest.NewRequest("GET", "/", nil))
 		if w.Code != 429 || w.Header().Get("Retry-After") != tc.want {
@@ -199,14 +199,14 @@ func TestRateLimitStoresFullDecision(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := &fakeAdmitter{decision: tc.decision, err: tc.err}
-			m, err := testRateLimitWithConfig(testRateLimitConfig{Client: f, KeyExtractor: func(echo.Context) (string, error) { return "a", nil }})
+			m, err := testRateLimitWithConfig(testRateLimitConfig{Client: f, KeyExtractor: func(*echo.Context) (string, error) { return "a", nil }})
 			if err != nil {
 				t.Fatal(err)
 			}
 			e := echo.New()
 			c := e.NewContext(httptest.NewRequest("GET", "/", nil), httptest.NewRecorder())
 			calls := 0
-			err = m(func(c echo.Context) error {
+			err = m(func(c *echo.Context) error {
 				calls++
 				d, ok := c.Get(rateLimitDecisionContextKey).(client.Decision)
 				if !ok || d != tc.decision {
@@ -215,14 +215,15 @@ func TestRateLimitStoresFullDecision(t *testing.T) {
 				return c.NoContent(204)
 			})(c)
 			if err != nil {
-				e.HTTPErrorHandler(err, c)
+				e.HTTPErrorHandler(c, err)
 			}
 			d, ok := c.Get(rateLimitDecisionContextKey).(client.Decision)
 			if ok != tc.present || (ok && d != tc.decision) {
 				t.Fatal("wrong error-handler decision", d, ok)
 			}
-			if c.Response().Status != tc.status {
-				t.Fatal(c.Response().Status)
+			resp, _ := echo.UnwrapResponse(c.Response())
+			if resp == nil || resp.Status != tc.status {
+				t.Fatalf("status %v, want %d", resp, tc.status)
 			}
 			wantCalls := 0
 			if tc.decision.Allowed {
@@ -296,12 +297,12 @@ func TestRateLimitTCPBinarySDK(t *testing.T) {
 	e := echo.New()
 	manager := &RateLimiter{client: sdk}
 	t.Cleanup(func() { _ = manager.Close() })
-	limit, err := RateLimiterWithConfig(RateLimiterConfig{KeyExtractor: func(echo.Context) (string, error) { return "acme", nil }})
+	limit, err := RateLimiterWithConfig(RateLimiterConfig{KeyExtractor: func(*echo.Context) (string, error) { return "acme", nil }})
 	if err != nil {
 		t.Fatal(err)
 	}
 	e.Use(manager.Bind, limit)
-	e.GET("/", func(c echo.Context) error {
+	e.GET("/", func(c *echo.Context) error {
 		d, ok := RateLimitDecision(c)
 		if !ok || d.ClientID != "acme" || !d.Allowed || d.Remaining != 0 || d.RetryAfterMs != 0 || d.Source != client.Remote {
 			t.Error("missing admitted decision", d, ok)
@@ -310,13 +311,13 @@ func TestRateLimitTCPBinarySDK(t *testing.T) {
 	})
 	defaultErrorHandler := e.HTTPErrorHandler
 	var deniedDecision bool
-	e.HTTPErrorHandler = func(err error, c echo.Context) {
+	e.HTTPErrorHandler = func(c *echo.Context, err error) {
 		d, ok := RateLimitDecision(c)
 		if !ok || d.Allowed || d.RetryAfterMs != 50 || d.Source != client.Remote {
 			t.Error("missing denied decision", d, ok)
 		}
 		deniedDecision = ok
-		defaultErrorHandler(err, c)
+		defaultErrorHandler(c, err)
 	}
 	for _, want := range []int{204, 429} {
 		w := httptest.NewRecorder()
@@ -358,13 +359,13 @@ func TestRateLimiterInitializationAndBinding(t *testing.T) {
 	}
 	for _, cfg := range []RateLimiterConfig{
 		{},
-		{Skipper: func(echo.Context) bool { return true }},
+		{Skipper: func(*echo.Context) bool { return true }},
 	} {
 		if _, err := RateLimiterWithConfig(cfg); err == nil {
 			t.Fatal("accepted a missing identity extractor")
 		}
 	}
-	limit, err := RateLimiterWithConfig(RateLimiterConfig{KeyExtractor: func(echo.Context) (string, error) {
+	limit, err := RateLimiterWithConfig(RateLimiterConfig{KeyExtractor: func(*echo.Context) (string, error) {
 		t.Error("missing or disabled binding invoked the extractor")
 		return "tenant", nil
 	}})
@@ -377,7 +378,7 @@ func TestRateLimiterInitializationAndBinding(t *testing.T) {
 			e.Use(disabled.Bind)
 		}
 		e.Use(limit)
-		e.GET("/", func(c echo.Context) error { return c.NoContent(204) })
+		e.GET("/", func(c *echo.Context) error { return c.NoContent(204) })
 		w := httptest.NewRecorder()
 		e.ServeHTTP(w, httptest.NewRequest("GET", "/", nil))
 		want := 503
@@ -391,7 +392,7 @@ func TestRateLimiterInitializationAndBinding(t *testing.T) {
 }
 
 func TestRateLimiterBindingsAreIsolated(t *testing.T) {
-	limit, err := RateLimiterWithConfig(RateLimiterConfig{KeyExtractor: func(echo.Context) (string, error) { return "tenant", nil }})
+	limit, err := RateLimiterWithConfig(RateLimiterConfig{KeyExtractor: func(*echo.Context) (string, error) { return "tenant", nil }})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -401,7 +402,7 @@ func TestRateLimiterBindingsAreIsolated(t *testing.T) {
 	first.Use((&RateLimiter{client: allowed}).Bind, limit)
 	second.Use((&RateLimiter{client: denied}).Bind, limit)
 	for _, e := range []*echo.Echo{first, second} {
-		e.GET("/", func(c echo.Context) error { return c.NoContent(204) })
+		e.GET("/", func(c *echo.Context) error { return c.NoContent(204) })
 	}
 	for _, tc := range []struct {
 		e      *echo.Echo
@@ -422,9 +423,9 @@ func assertRateLimiterClosed(t *testing.T, manager *RateLimiter, limit echo.Midd
 	t.Helper()
 	e := echo.New()
 	c := e.NewContext(httptest.NewRequest("GET", "/", nil), httptest.NewRecorder())
-	err := manager.Bind(limit(func(echo.Context) error { t.Error("closed SDK admitted request"); return nil }))(c)
+	err := manager.Bind(limit(func(*echo.Context) error { t.Error("closed SDK admitted request"); return nil }))(c)
 	var he *echo.HTTPError
-	if !errors.As(err, &he) || he.Code != 503 || !errors.Is(he.Internal, client.ErrClosed) {
+	if !errors.As(err, &he) || he.Code != 503 || !errors.Is(err, client.ErrClosed) {
 		t.Fatal("SDK survived close", err)
 	}
 }
@@ -436,7 +437,7 @@ func TestRateLimiterSharesAndClosesSDK(t *testing.T) {
 	}
 	defer func() { _ = manager.Close() }()
 	first := manager.client
-	extract := func(echo.Context) (string, error) { return "tenant", nil }
+	extract := func(*echo.Context) (string, error) { return "tenant", nil }
 	for range 2 {
 		if _, err := RateLimiterWithConfig(RateLimiterConfig{KeyExtractor: extract}); err != nil {
 			t.Fatal(err)
@@ -463,7 +464,7 @@ func TestRateLimiterConcurrentRegistrationAndClose(t *testing.T) {
 	}
 	defer func() { _ = manager.Close() }()
 	first := manager.client
-	extract := func(echo.Context) (string, error) { return "tenant", nil }
+	extract := func(*echo.Context) (string, error) { return "tenant", nil }
 	var wg sync.WaitGroup
 	start := make(chan struct{})
 	for i := range 32 {

@@ -1,6 +1,6 @@
 # Rate limiting
 
-Bean creates one shared TCP binary limiter SDK during `bean.New()`, binds it to requests, and closes it after handlers drain. Use the public `github.com/retail-ai-inc/bean/v2/middleware` package for route policy. The [runnable API example](../examples/rate-limit-api) includes authentication, custom JSON and shutdown.
+Bean creates one shared TCP binary limiter SDK during `bean.New()`, binds it to requests, and closes it after handlers drain. Use the public `github.com/retail-ai-inc/bean/v3/middleware` package for route policy. The [runnable API example](../examples/rate-limit-api) includes authentication, custom JSON and shutdown.
 
 ## Configure
 
@@ -38,7 +38,7 @@ Configuration initializes the client; install middleware to enforce quotas:
 
 ```go
 limit, err := middleware.RateLimiterWithConfig(middleware.RateLimiterConfig{
-    KeyExtractor: func(c echo.Context) (string, error) {
+    KeyExtractor: func(c *echo.Context) (string, error) {
         id, ok := c.Get("clientId").(string)
         if !ok || id == "" {
             return "", echo.NewHTTPError(http.StatusUnauthorized, "client identity required")
@@ -56,7 +56,7 @@ api.GET("/orders", ordersHandler)
 `KeyExtractor` returns a verified canonical client/tenant ID and is required even when checks are disabled. Optional `Skipper` uses Echo's `middleware.Skipper` type; returning `true` bypasses identity extraction and quota consumption. When omitted, every request is checked. For global enforcement, use `b.UseMiddlewares(limit)` after global authentication and exempt health routes with:
 
 ```go
-Skipper: func(c echo.Context) bool {
+Skipper: func(c *echo.Context) bool {
     return c.Path() == "/healthz" || c.Path() == "/readyz"
 },
 ```
@@ -71,7 +71,7 @@ Your application controls the response body. Register `b.UseErrorHandlerFuncs` b
 
 ```go
 if d, ok := middleware.RateLimitDecision(c); ok {
-    response["rateLimit"] = echo.Map{
+    response["rateLimit"] = map[string]any{
         "allowed": d.Allowed,
         "remaining": d.Remaining,
         "retryAfterMs": d.RetryAfterMs,

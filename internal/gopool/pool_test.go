@@ -4,6 +4,7 @@ import (
 	"log"
 	"math"
 	"math/rand"
+	"sync"
 	"testing"
 	"time"
 
@@ -292,4 +293,150 @@ func setup(t *testing.T) {
 
 	defaultPool = initDefaultPool()
 	pools = make(map[string]*ants.Pool)
+}
+
+// A task that looks up a pool while the pools are being released must not block the release until the timeout.
+func Test_ReleaseAllPools_DoesNotBlockGetPool(t *testing.T) {
+	setup(t)
+
+	p := newPool(t)
+	require.NoError(t, Register("lookup", p))
+
+	started := make(chan struct{})
+	require.NoError(t, p.Submit(func() {
+		close(started)
+		time.Sleep(50 * time.Millisecond)
+		_, _ = GetPool("lookup") // e.g. async.ExecuteContext with a pool name
+	}))
+	<-started
+
+	begin := time.Now()
+	err := ReleaseAllPools(2 * time.Second)()
+	require.NoError(t, err)
+	assert.Less(t, time.Since(begin), time.Second)
+	assert.Empty(t, Pools())
+}
+
+func Test_ReleasePools_PreservesOtherPools(t *testing.T) {
+	for _, timeout := range []time.Duration{0, time.Second} {
+		t.Run(timeout.String(), func(t *testing.T) {
+			setup(t)
+			owned, other := newPool(t), newPool(t)
+			t.Cleanup(owned.Release)
+			t.Cleanup(other.Release)
+			registered := make(map[string]*ants.Pool)
+			closeOwned := ReleasePools(registered, timeout)
+			require.NoError(t, Register("owned", owned))
+			registered["owned"] = owned
+			require.NoError(t, Register("other", other))
+			require.NoError(t, closeOwned())
+			require.NoError(t, closeOwned())
+			_, err := GetPool("owned")
+			assert.Error(t, err)
+			got, err := GetPool("other")
+			require.NoError(t, err)
+			assert.Same(t, other, got)
+			require.NoError(t, other.Submit(func() {}))
+			require.NoError(t, GetDefaultPool().Submit(func() {}))
+		})
+	}
+}
+
+func Test_ReleasePools_PreservesReplacement(t *testing.T) {
+	setup(t)
+	old, replacement := newPool(t), newPool(t)
+	t.Cleanup(old.Release)
+	t.Cleanup(replacement.Release)
+	require.NoError(t, Register("same-name", old))
+	closeOld := ReleasePools(map[string]*ants.Pool{"same-name": old}, 0)
+	poolsMu.Lock()
+	pools["same-name"] = replacement
+	poolsMu.Unlock()
+	require.NoError(t, closeOld())
+	got, err := GetPool("same-name")
+	require.NoError(t, err)
+	assert.Same(t, replacement, got)
+	require.NoError(t, replacement.Submit(func() {}))
+}
+
+func Test_ReleasePools_TimeoutDoesNotRemoveOtherPools(t *testing.T) {
+	setup(t)
+	owned, other := newPool(t), newPool(t)
+	t.Cleanup(owned.Release)
+	t.Cleanup(other.Release)
+	require.NoError(t, Register("owned", owned))
+	require.NoError(t, Register("other", other))
+	started, unblock, done := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	require.NoError(t, owned.Submit(func() {
+		close(started)
+		<-unblock
+		_, _ = GetPool("other")
+		close(done)
+	}))
+	<-started
+	closeOwned := ReleasePools(map[string]*ants.Pool{"owned": owned}, 20*time.Millisecond)
+	err := closeOwned()
+	close(unblock)
+	<-done
+	require.Error(t, err)
+	assert.Error(t, closeOwned(), "repeated cleanup preserves the original error")
+	_, err = GetPool("owned")
+	assert.Error(t, err)
+	got, err := GetPool("other")
+	require.NoError(t, err)
+	assert.Same(t, other, got)
+}
+
+func Test_AcquireDefaultPool_Lifecycle(t *testing.T) {
+	for _, timeout := range []time.Duration{0, time.Second} {
+		t.Run(timeout.String(), func(t *testing.T) {
+			setup(t)
+			closeFirst := AcquireDefaultPool(timeout)
+			closeSecond := AcquireDefaultPool(timeout)
+			t.Cleanup(func() { require.NoError(t, closeFirst()) })
+			t.Cleanup(func() { require.NoError(t, closeSecond()) })
+			require.NoError(t, closeFirst())
+			require.NoError(t, closeFirst())
+			done := make(chan struct{})
+			require.NoError(t, GetDefaultPool().Submit(func() { close(done) }))
+			<-done
+			require.NoError(t, closeSecond())
+			assert.ErrorIs(t, GetDefaultPool().Submit(func() {}), ants.ErrPoolClosed)
+			closeReopened := AcquireDefaultPool(timeout)
+			t.Cleanup(func() { require.NoError(t, closeReopened()) })
+			done = make(chan struct{})
+			require.NoError(t, GetDefaultPool().Submit(func() { close(done) }))
+			<-done
+		})
+	}
+}
+
+func Test_AcquireDefaultPool_ConcurrentOwners(t *testing.T) {
+	setup(t)
+	closeBase := AcquireDefaultPool(time.Second)
+	t.Cleanup(func() { require.NoError(t, closeBase()) })
+	var wg sync.WaitGroup
+	for range 32 {
+		wg.Go(func() {
+			closeOwner := AcquireDefaultPool(time.Second)
+			assert.NoError(t, closeOwner())
+			assert.NoError(t, closeOwner())
+		})
+	}
+	wg.Wait()
+	assert.False(t, GetDefaultPool().IsClosed())
+	require.NoError(t, closeBase())
+	assert.True(t, GetDefaultPool().IsClosed())
+}
+
+// After a release the default pool rejects tasks until it is rebooted.
+func Test_RebootDefaultPool(t *testing.T) {
+	setup(t)
+	require.NoError(t, ReleaseAllPools(time.Second)())
+	assert.ErrorIs(t, GetDefaultPool().Submit(func() {}), ants.ErrPoolClosed)
+
+	RebootDefaultPool()
+	done := make(chan struct{})
+	require.NoError(t, GetDefaultPool().Submit(func() { close(done) }))
+	<-done
 }

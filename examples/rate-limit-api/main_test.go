@@ -6,7 +6,7 @@ import (
 	"net/http/httptest"
 	"testing"
 
-	"github.com/labstack/echo/v4"
+	"github.com/labstack/echo/v5"
 )
 
 func TestAuthenticate(t *testing.T) {
@@ -33,7 +33,7 @@ func TestAuthenticate(t *testing.T) {
 			}
 			c := e.NewContext(req, httptest.NewRecorder())
 			called := false
-			err := authenticate(tc.expected)(func(c echo.Context) error {
+			err := authenticate(tc.expected)(func(c *echo.Context) error {
 				called = true
 				if got := c.Get("clientId"); got != "demo-client" {
 					t.Errorf("authenticated identity = %v, want demo-client", got)
